@@ -1,4 +1,5 @@
 """ASGI entrypoint: web UI + REST push + MCP (streamable HTTP) on one port."""
+import asyncio
 import base64
 import hmac
 import json
@@ -10,7 +11,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from . import agents, agents_ui, oauth, store, ui
+from . import agents, agents_ui, cf_access, oauth, store, ui
 
 TOKEN = os.environ.get("INBOX_API_TOKEN", "").encode()
 BASE_URL = ui.BASE_URL
@@ -376,10 +377,17 @@ class Guard:
                       (path.startswith("/s/") and scope["method"] in ("GET", "HEAD"))):
                 creds = _ui_creds()
                 got = h.get(b"authorization", b"")
+                user = _display_user(h, creds)
                 if creds and not _basic_ok(got, creds):
-                    return await self._json(send, 401, {"error": "authentication required"},
-                                            [(b"www-authenticate", b'Basic realm="artifact-inbox", charset="UTF-8"')])
-                tok = ui.CURRENT_USER.set(_display_user(h, creds))
+                    # Signed in through Cloudflare Access with an allowed email: no second password.
+                    email = await asyncio.to_thread(cf_access.verified_email,
+                                                    h.get(cf_access.HEADER, b"").decode("latin-1")) \
+                        if cf_access.enabled() and h.get(cf_access.HEADER) else None
+                    if not email:
+                        return await self._json(send, 401, {"error": "authentication required"},
+                                                [(b"www-authenticate", b'Basic realm="artifact-inbox", charset="UTF-8"')])
+                    user = email
+                tok = ui.CURRENT_USER.set(user)
                 try:
                     return await self.app(scope, receive, send)
                 finally:

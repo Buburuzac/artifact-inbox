@@ -432,6 +432,9 @@ async def project(request: Request) -> Response:
 
 def settings(request: Request) -> Response:
     auth = t("Enabled") if os.environ.get("INBOX_UI_PASSWORD") else t("Managed by reverse proxy")
+    from . import cf_access
+    access = (t("Signed-in users skip the password: {emails}", emails=e(", ".join(sorted(cf_access.EMAILS))))
+              if cf_access.enabled() else t("Not configured"))
     body = (f"<p class=muted>{t('Manage how people and agents access this inbox.')}</p>"
             "<div class='grid grid-2'>"
             f"<div class=card><h3 class=card-title>{t('Public address')}</h3><dl class=kv>"
@@ -439,7 +442,8 @@ def settings(request: Request) -> Response:
             f"<dt>{t('Connecting agents')}</dt><dd><a href=/install>{e(BASE_URL)}/install</a></dd>"
             f"<dt>{t('Time zone')}</dt><dd>{e(i18n.tz_name())}</dd></dl>"
             f"<p class=hint>{t('Links returned to agents use this address.')}</p></div>"
-            f"<div class=card><h3 class=card-title>{t('Access')}</h3><dl class=kv><dt>{t('Web password')}</dt><dd>{auth}</dd></dl>"
+            f"<div class=card><h3 class=card-title>{t('Access')}</h3><dl class=kv><dt>{t('Web password')}</dt><dd>{auth}</dd>"
+            f"<dt>Cloudflare Access</dt><dd>{access}</dd></dl>"
             f"<p class=hint>{t('API requests require an admin or per-agent bearer token.')}</p>"
             f"<a class=btn href=/agents>{icon('key', 16)} {t('Manage agents')}</a></div>"
             f"<div class=card><h3 class=card-title>{t('Sharing')}</h3><p class=hint>"

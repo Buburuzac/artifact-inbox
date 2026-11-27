@@ -582,3 +582,41 @@ def test_oauth_metadata_follows_published_host(client, monkeypatch):
     other = client.get("/.well-known/oauth-protected-resource", headers={"Host": "evil.example"}).json()
     assert other["resource"] == ui.BASE_URL + "/mcp"
     assert "https://art.example.org/mcp" in client.get("/agents").text
+
+
+def test_cloudflare_access_jwt_replaces_password(client, monkeypatch):
+    import time as _t
+
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from app import cf_access
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    monkeypatch.setenv("INBOX_UI_PASSWORD", "s3cret")
+    monkeypatch.setattr(cf_access, "TEAM", "team.cloudflareaccess.com")
+    monkeypatch.setattr(cf_access, "AUD", ["aud-1"])
+    monkeypatch.setattr(cf_access, "EMAILS", {"boss@example.com"})
+    monkeypatch.setattr(cf_access, "signing_key", lambda token: key.public_key())
+
+    def tok(email="boss@example.com", aud="aud-1", iss="https://team.cloudflareaccess.com", exp=300, signer=key):
+        now = int(_t.time())
+        return pyjwt.encode({"email": email, "aud": [aud], "iss": iss, "iat": now, "exp": now + exp}, signer, "RS256")
+
+    def get(token):
+        return client.get("/", headers={"Cf-Access-Jwt-Assertion": token})
+
+    ok = get(tok())
+    assert ok.status_code == 200 and "boss@example.com" in ok.text
+    assert get(tok(email="intruder@example.com")).status_code == 401
+    assert get(tok(aud="other-app")).status_code == 401
+    assert get(tok(iss="https://evil.cloudflareaccess.com")).status_code == 401
+    assert get(tok(exp=-120)).status_code == 401
+    assert get(tok(signer=other)).status_code == 401  # forged signature
+    assert get("garbage").status_code == 401
+    assert client.get("/", headers={"Cf-Access-Authenticated-User-Email": "boss@example.com"}).status_code == 401
+    # the machine endpoints are unaffected: a browser JWT is not an API token
+    assert client.post("/api/push", headers={"Cf-Access-Jwt-Assertion": tok()},
+                       files={"file": ("a.md", b"x")}).status_code == 401
+    monkeypatch.setattr(cf_access, "EMAILS", set())  # not configured: password only
+    assert get(tok()).status_code == 401

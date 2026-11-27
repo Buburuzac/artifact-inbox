@@ -106,6 +106,7 @@ Known limitations: one human user (no multi-user, no per-agent permissions beyon
 | `INBOX_BASE_URL` | Public URL, used in returned links and the `/install` page (default `http://localhost:8000`) |
 | `INBOX_DATA_DIR` | Data directory inside the container (default `/data`) |
 | `INBOX_EXTRA_URLS` | Other public URLs of the same instance, comma-separated; OAuth metadata follows the host a client used (`COOLIFY_URL` is added automatically) |
+| `INBOX_ACCESS_TEAM_DOMAIN`, `INBOX_ACCESS_AUD`, `INBOX_ACCESS_EMAILS` | Cloudflare Access sign-in instead of the UI password: team domain (`<team>.cloudflareaccess.com`), the Access application's AUD tag, and the allowed emails (comma-separated). See [DEPLOYMENT](docs/DEPLOYMENT.md) |
 | `INBOX_LANG` | Web UI language: `en` (default) or `ru` |
 | `INBOX_TZ` | Time zone for dates in the web UI, e.g. `Europe/Warsaw` (default `UTC`) |
 

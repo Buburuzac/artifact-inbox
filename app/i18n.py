@@ -155,6 +155,8 @@ RU = {
     "This app is not from Anthropic. Allow only if you started this connection yourself.":
         "Это приложение не от Anthropic. Разрешайте, только если подключение начали вы сами.",
     "Allow": "Разрешить",
+    "Signed-in users skip the password: {emails}": "Вошедшие через Cloudflare заходят без пароля: {emails}",
+    "Not configured": "Не настроен",
     "Deny": "Отклонить",
     "Connection rejected": "Запрос на подключение отклонён",
     "Claude connector (OAuth)": "Коннектор Claude (OAuth)",

@@ -65,9 +65,12 @@ The image runs as a plain Coolify application (build pack *Docker Image*):
   `::1`, where uvicorn does not listen, and the container never becomes healthy;
 - if TLS ends at Cloudflare (Tunnel), turn *Force HTTPS* off in Coolify, otherwise the redirect loops.
 
-Behind Cloudflare Access, the sidebar shows the signed-in email (`Cf-Access-Authenticated-User-Email`). That header is
-only displayed; it never grants access, so keep `INBOX_UI_PASSWORD` set or make sure the container is reachable only
-through Access. Agents need `/mcp`, `/api/*`, `/install*` and share links `/s/*` without Access (a bypass policy, a
+Behind Cloudflare Access you can drop the second password prompt: set `INBOX_ACCESS_TEAM_DOMAIN`
+(`<team>.cloudflareaccess.com`), `INBOX_ACCESS_AUD` (the Access application's AUD tag) and `INBOX_ACCESS_EMAILS`
+(who may skip the password). The inbox then verifies the `Cf-Access-Jwt-Assertion` JWT on every UI request: RS256
+signature against the team's published keys, audience, issuer and expiry, and the email against the list. Requests
+without a valid JWT (another hostname, the LAN port, a forged header) still need `INBOX_UI_PASSWORD`. The plain
+`Cf-Access-Authenticated-User-Email` header is only ever displayed, never trusted. Agents need `/mcp`, `/api/*`, `/install*` and share links `/s/*` without Access (a bypass policy, a
 separate hostname, or the LAN address).
 
 Claude connectors (OAuth) additionally need `/.well-known/oauth-*`, `/oauth/register`, `/oauth/token` and
