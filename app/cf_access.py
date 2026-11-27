@@ -6,9 +6,12 @@ whose JWT verifies (RS256 signature from the team's keys, audience, issuer, expi
 on the list skips the basic-auth prompt. Anything else falls back to INBOX_UI_PASSWORD, so a direct or
 non-Access address keeps working with the password and a forged header gets nothing.
 """
+import logging
 import os
 
 import jwt
+
+log = logging.getLogger("uvicorn.error")
 
 TEAM = os.environ.get("INBOX_ACCESS_TEAM_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
 AUD = [a.strip() for a in os.environ.get("INBOX_ACCESS_AUD", "").split(",") if a.strip()]
@@ -35,7 +38,11 @@ def verified_email(token: str) -> str | None:
         claims = jwt.decode(token, signing_key(token), algorithms=["RS256"], audience=AUD,
                             issuer=f"https://{TEAM}", options={"require": ["exp", "iat", "aud", "iss"]},
                             leeway=30)
-    except (jwt.PyJWTError, OSError, ValueError):
+    except (jwt.PyJWTError, OSError, ValueError) as exc:
+        log.warning("Cloudflare Access JWT rejected: %s: %s", type(exc).__name__, exc)
         return None
     email = str(claims.get("email") or "").lower()
-    return email if email and (email in EMAILS or "*" in EMAILS) else None
+    if email and (email in EMAILS or "*" in EMAILS):
+        return email
+    log.warning("Cloudflare Access JWT valid, but %r is not in INBOX_ACCESS_EMAILS", email or "(no email)")
+    return None
