@@ -70,5 +70,10 @@ only displayed; it never grants access, so keep `INBOX_UI_PASSWORD` set or make 
 through Access. Agents need `/mcp`, `/api/*`, `/install*` and share links `/s/*` without Access (a bypass policy, a
 separate hostname, or the LAN address).
 
+Claude connectors (OAuth) additionally need `/.well-known/oauth-*`, `/oauth/register`, `/oauth/token` and
+`/oauth/revoke` reachable without Access; they are public by design. `/oauth/authorize` is the consent page and stays
+behind the UI login. `INBOX_BASE_URL` must be the address the connector uses, because the OAuth metadata is built
+from it.
+
 To move an existing instance, stop the old container, copy its data volume into the new one
 (`docker run --rm -v old:/from:ro -v new:/to alpine cp -a /from/. /to/`), then deploy.

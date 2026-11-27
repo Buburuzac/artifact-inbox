@@ -94,7 +94,7 @@ def form_error(message: str = "Form expired. Reload the page and try again.", st
 
 
 def page(title: str, body: str, status: int = 200, side: str = "", script: str = "", public: bool = False,
-         actions: str = "", heading: str | None = None) -> HTMLResponse:
+         actions: str = "", heading: str | None = None, form_action: str = "") -> HTMLResponse:
     nonce = secrets.token_urlsafe(12)
     if not public:
         # Every server-rendered form carries a token. This works behind a proxy even when
@@ -121,7 +121,7 @@ def page(title: str, body: str, status: int = 200, side: str = "", script: str =
            f"<body>{frame}{inline}</body></html>")
     return HTMLResponse(doc, status_code=status, headers={
         "Content-Security-Policy": "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; "
-                                   "frame-src 'self'; connect-src 'self'; object-src 'self'; form-action 'self'; "
+                                   f"frame-src 'self'; connect-src 'self'; object-src 'self'; form-action 'self'{' ' + form_action if form_action else ''}; "
                                    f"base-uri 'none'; frame-ancestors 'self'; script-src 'self' 'nonce-{nonce}'",
         "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
         "X-Robots-Tag": "noindex, nofollow" if public else "noindex"})

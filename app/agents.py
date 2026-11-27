@@ -68,13 +68,22 @@ def verify_token(token: str) -> str | None:
         return None
     h = _hash(token)
     with store.db() as c:
-        row = c.execute("SELECT id,name FROM agents WHERE token_hash=? AND revoked_at IS NULL", (h,)).fetchone()
+        row = c.execute("SELECT id,name FROM agents WHERE token_hash=? AND revoked_at IS NULL "
+                        "AND (expires_at IS NULL OR expires_at>?)", (h, store.now())).fetchone()
         if not row:
             return None
         if time.monotonic() - _touched.get(row["id"], -1e9) > _TOUCH_EVERY:
             _touched[row["id"]] = time.monotonic()
             c.execute("UPDATE agents SET last_used_at=? WHERE id=?", (store.now(), row["id"]))
     return row["name"]
+
+
+def new_token() -> str:
+    return TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+
+def hash_token(token: str) -> str:
+    return _hash(token)
 
 
 def list_agents() -> list[dict]:

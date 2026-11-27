@@ -144,6 +144,22 @@ RU = {
     "revoked": "отозван",
     "active": "активен",
     "Name of the agent": "Имя агента",
+    # OAuth
+    "Connect a connector": "Подключение коннектора",
+    "Connect {name}?": "Подключить «{name}»?",
+    "The app will be able to list, read, add and change artifacts in this inbox.":
+        "Приложение сможет просматривать, читать, добавлять и изменять артефакты в этом инбоксе.",
+    "After you allow, you return to": "После разрешения вы вернётесь на",
+    "The connection appears on the Agents page, where you can revoke it at any time.":
+        "Подключение появится на странице «Агенты», там его можно отозвать в любой момент.",
+    "This app is not from Anthropic. Allow only if you started this connection yourself.":
+        "Это приложение не от Anthropic. Разрешайте, только если подключение начали вы сами.",
+    "Allow": "Разрешить",
+    "Deny": "Отклонить",
+    "Connection rejected": "Запрос на подключение отклонён",
+    "Claude connector (OAuth)": "Коннектор Claude (OAuth)",
+    "In Claude: Settings → Connectors → Add custom connector, URL": "В Claude: Settings → Connectors → Add custom connector, адрес",
+    "You confirm the connection here; it then appears in the list below.": "Подключение подтверждается здесь, после чего оно появится в списке ниже.",
 }
 
 

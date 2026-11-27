@@ -74,6 +74,30 @@ CREATE TABLE IF NOT EXISTS claims (
   used_at TEXT
 );
 CREATE INDEX IF NOT EXISTS items_done_created ON items(done, created_at DESC);
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id TEXT PRIMARY KEY,
+  secret_hash TEXT,
+  name TEXT NOT NULL,
+  redirect_uris TEXT NOT NULL,
+  auth_method TEXT NOT NULL,
+  cimd INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  code_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_grants (
+  id TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  refresh_hash TEXT NOT NULL UNIQUE,
+  refresh_expires_at REAL NOT NULL,
+  revoked_at TEXT
+);
 """
 _lock = threading.Lock()
 # Name of the per-agent token that authenticated the current request (None for the admin token).
@@ -108,6 +132,9 @@ def init() -> None:
         if "project_id" not in columns:
             c.execute("ALTER TABLE items ADD COLUMN project_id TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS items_project_created ON items(project_id, created_at DESC)")
+        if "expires_at" not in {r[1] for r in c.execute("PRAGMA table_info(agents)")}:
+            # Set only for OAuth access tokens, which are short-lived and rotated by refresh.
+            c.execute("ALTER TABLE agents ADD COLUMN expires_at TEXT")
 
 
 def norm_category(v) -> str:

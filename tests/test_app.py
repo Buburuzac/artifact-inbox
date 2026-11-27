@@ -487,3 +487,84 @@ def test_sidebar_shows_access_email_for_display_only(client, monkeypatch):
     assert client.get("/", headers=hdr).status_code == 401  # the header never grants access
     basic = "Basic " + base64.b64encode(b"admin:s3cret").decode()
     assert "someone@example.com" in client.get("/", headers={**hdr, "Authorization": basic}).text
+
+
+def _pkce():
+    import hashlib
+    verifier = "v" * 64
+    return verifier, base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+
+
+def test_oauth_discovery_and_challenge(client):
+    r = client.post("/mcp", json={})
+    assert r.status_code == 401 and "resource_metadata=" in r.headers["www-authenticate"]
+    meta = client.get("/.well-known/oauth-protected-resource").json()
+    assert meta["resource"] == ui.BASE_URL + "/mcp"
+    srv = client.get("/.well-known/oauth-authorization-server").json()
+    assert srv["code_challenge_methods_supported"] == ["S256"] and srv["registration_endpoint"].endswith("/oauth/register")
+    assert client.options("/oauth/token").status_code == 200
+
+
+def test_oauth_full_flow_refresh_and_revoke(client, monkeypatch):
+    monkeypatch.setenv("INBOX_UI_PASSWORD", "s3cret")
+    basic = {"Authorization": "Basic " + base64.b64encode(b"admin:s3cret").decode()}
+    reg = client.post("/oauth/register", json={"client_name": "Claude", "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                                               "token_endpoint_auth_method": "none"})
+    assert reg.status_code == 201
+    cid = reg.json()["client_id"]
+    verifier, chal = _pkce()
+    q = {"response_type": "code", "client_id": cid, "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+         "code_challenge": chal, "code_challenge_method": "S256", "state": "st", "resource": ui.BASE_URL + "/mcp"}
+    assert client.get("/oauth/authorize", params=q).status_code == 401  # consent needs the UI login
+    page = client.get("/oauth/authorize", params=q, headers=basic)
+    assert page.status_code == 200 and "Claude" in page.text and "form-action 'self' https://claude.ai" in page.headers["content-security-policy"]
+    assert client.post("/oauth/authorize", data={**q, "decision": "allow"}, headers=basic,
+                       follow_redirects=False).status_code == 403  # form token required
+    r = client.post("/oauth/authorize", data=form({**q, "decision": "allow"}), headers=basic, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("https://claude.ai/api/mcp/auth_callback?code=")
+    code = re.search(r"code=([^&]+)", r.headers["location"]).group(1)
+    assert "state=st" in r.headers["location"]
+    bad = client.post("/oauth/token", data={"grant_type": "authorization_code", "code": code, "client_id": cid,
+                                            "code_verifier": "x" * 64})
+    assert bad.status_code == 400  # wrong verifier burns the code
+    r = client.post("/oauth/authorize", data=form({**q, "decision": "allow"}), headers=basic, follow_redirects=False)
+    code = re.search(r"code=([^&]+)", r.headers["location"]).group(1)
+    tok = client.post("/oauth/token", data={"grant_type": "authorization_code", "code": code, "client_id": cid,
+                                            "code_verifier": verifier, "redirect_uri": q["redirect_uri"]})
+    assert tok.status_code == 200, tok.text
+    access, refresh = tok.json()["access_token"], tok.json()["refresh_token"]
+    assert client.post("/oauth/token", data={"grant_type": "authorization_code", "code": code, "client_id": cid,
+                                             "code_verifier": verifier}).status_code == 400  # single use
+    hdr = {"Authorization": "Bearer " + access}
+    pushed = client.post("/api/push", headers=hdr, files={"file": ("o.md", b"# oauth")}, data={"title": "Via OAuth"})
+    assert pushed.status_code == 201
+    assert store.get_item(pushed.json()["id"])["source_agent"] == "Claude OAuth"
+    new = client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": cid}).json()
+    assert client.post("/api/push", headers=hdr, files={"file": ("o.md", b"x")}).status_code == 401  # old access rotated out
+    assert client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh,
+                                             "client_id": cid}).status_code == 400  # old refresh rotated out
+    hdr = {"Authorization": "Bearer " + new["access_token"]}
+    assert client.post("/api/push", headers=hdr, files={"file": ("o.md", b"x")}).status_code == 201
+    from app import agents
+    agent = next(a for a in agents.list_agents() if a["name"] == "Claude OAuth" and not a["revoked_at"])
+    agents.revoke(agent["id"])
+    assert client.post("/api/push", headers=hdr, files={"file": ("o.md", b"x")}).status_code == 401
+    assert client.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": new["refresh_token"],
+                                             "client_id": cid}).status_code == 400
+
+
+def test_oauth_rejects_bad_requests(client):
+    assert client.post("/oauth/register", json={"redirect_uris": ["http://evil.example/cb"]}).status_code == 400
+    reg = client.post("/oauth/register", json={"redirect_uris": ["https://app.example/cb"]}).json()
+    assert reg["client_secret"]  # confidential client by default
+    q = {"response_type": "code", "client_id": reg["client_id"], "redirect_uri": "https://other.example/cb",
+         "code_challenge": "c" * 43, "code_challenge_method": "S256"}
+    r = client.get("/oauth/authorize", params=q, follow_redirects=False)
+    assert r.status_code == 400  # unknown redirect_uri: error page, never a redirect
+    q["redirect_uri"] = "https://app.example/cb"
+    q["code_challenge_method"] = "plain"
+    r = client.get("/oauth/authorize", params=q, follow_redirects=False)
+    assert r.status_code == 303 and "error=invalid_request" in r.headers["location"]
+    assert client.post("/oauth/token", data={"grant_type": "authorization_code", "client_id": reg["client_id"],
+                                             "client_secret": "wrong"}).status_code == 401
+    assert client.get("/oauth/authorize", params={"client_id": "https://evil.example/client.json"}).status_code == 400

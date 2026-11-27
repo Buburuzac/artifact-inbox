@@ -33,6 +33,10 @@ def _view(extra: str = "", status: int = 200) -> Response:
             "<form method=post action='/agents/new' class=inline-form>"
             f"<input name=name placeholder='{t('e.g. claude-code')}' aria-label='{t('Name of the agent')}' required maxlength=40 style='min-width:260px'>"
             f"<button class='btn btn-primary'>{t('Create install link')}</button></form></div>"
+            f"<div class=card><h3 class=card-title>{ui.icon('link')} {t('Claude connector (OAuth)')}</h3>"
+            f"<p class=hint>{t('In Claude: Settings → Connectors → Add custom connector, URL')}</p>"
+            + ui.copy_line("connector-url", f"{ui.BASE_URL}/mcp")
+            + f"<p class=hint>{t('You confirm the connection here; it then appears in the list below.')}</p></div>"
             + (f"<div class='card card-flush'><div class=card-head><h3 class=card-title>{t('Pending install links')}</h3></div>"
                f"<table class=table><tbody>{pending}</tbody></table></div>" if pending else "")
             + f"<div class='card card-flush'><div class=card-head><h3 class=card-title>{ui.icon('key')} {t('Agents')}</h3></div>"

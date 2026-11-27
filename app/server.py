@@ -10,7 +10,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from . import agents, agents_ui, store, ui
+from . import agents, agents_ui, oauth, store, ui
 
 TOKEN = os.environ.get("INBOX_API_TOKEN", "").encode()
 BASE_URL = ui.BASE_URL
@@ -349,14 +349,21 @@ class Guard:
             if path == "/api/claim":  # public by design: protected by the single-use secret in the body
                 if int(h.get(b"content-length", b"0") or 0) > 4096:
                     return await self._json(send, 413, {"error": "too large"})
+            elif path.startswith("/.well-known/") or path in oauth.PUBLIC_PATHS or \
+                    (path.startswith("/oauth/") and scope["method"] == "OPTIONS"):
+                # OAuth discovery, client registration and token endpoints: public by design.
+                if int(h.get(b"content-length", b"0") or 0) > oauth.MAX_BODY:
+                    return await self._json(send, 413, {"error": "too large"})
             elif path == "/mcp" or path.startswith(("/mcp/", "/api/")) or path == "/api":
                 got = h.get(b"authorization", b"")
                 supplied = got[7:].strip() if got[:7].lower() == b"bearer " else b""
                 admin = bool(TOKEN) and hmac.compare_digest(supplied, TOKEN)
                 who = None if admin else agents.verify_token(supplied.decode("latin-1")) if supplied else None
                 if not (admin or who):
+                    mcp_path = path == "/mcp" or path.startswith("/mcp/")
                     return await self._json(send, 401, {"error": "missing or invalid bearer token"},
-                                            [(b"www-authenticate", b'Bearer realm="artifact-inbox"')])
+                                            [(b"www-authenticate", oauth.challenge("invalid_token" if supplied else None)
+                                              if mcp_path else b'Bearer realm="artifact-inbox"')])
                 if int(h.get(b"content-length", b"0") or 0) > MAX_REQ:
                     return await self._json(send, 413, {"error": "file too large (limit 50 MB)"})
                 tok = store.CURRENT_AGENT.set(who)
@@ -393,6 +400,7 @@ def build():
     app.router.routes.extend(ui.routes)
     from starlette.routing import Route
     app.router.routes.extend(agents_ui.routes)
+    app.router.routes.extend(oauth.routes)
     app.router.routes.append(Route("/api/claim", api_claim, methods=["POST"]))
     app.router.routes.append(Route("/api/push", api_push, methods=["POST"]))
     app.router.routes.append(Route("/api/projects", api_projects, methods=["GET", "POST"]))

@@ -24,6 +24,9 @@ to just answer in chat.
 
 - **Agent-friendly**: MCP (streamable HTTP) at `/mcp`, REST at `/api/push`, and `/install`, a page an agent can
   follow to configure itself (plus a ready-made skill, `/install/SKILL.md`).
+- **Claude connectors (OAuth 2.1)**: add `https://your-host/mcp` in Claude (claude.ai, Desktop, mobile) under
+  *Settings → Connectors → Add custom connector*, approve it in the inbox, done. Discovery, dynamic client
+  registration, PKCE and rotating refresh tokens; each connection shows up on the Agents page and can be revoked.
 - **Per-agent tokens with one-click setup**: in the UI, *Agents → Add agent* gives you a **single-use install link**.
   Hand it to the agent ("install this: https://your-host/install?claim=..."); it swaps the link for its own token,
   and the inbox then labels everything it pushes with that name. Revoke one agent later without touching the others.
