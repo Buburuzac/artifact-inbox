@@ -3,7 +3,7 @@ from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 from starlette.routing import Route
 
-from . import agents, i18n, store, ui
+from . import agents, i18n, oauth, store, ui
 from .i18n import t
 
 e = ui.e
@@ -35,7 +35,7 @@ def _view(extra: str = "", status: int = 200) -> Response:
             f"<button class='btn btn-primary'>{t('Create install link')}</button></form></div>"
             f"<div class=card><h3 class=card-title>{ui.icon('link')} {t('Claude connector (OAuth)')}</h3>"
             f"<p class=hint>{t('In Claude: Settings → Connectors → Add custom connector, URL')}</p>"
-            + ui.copy_line("connector-url", f"{ui.BASE_URL}/mcp")
+            + "".join(ui.copy_line(f"connector-url-{i}", f"{u}/mcp") for i, u in enumerate(oauth.public_urls()))
             + f"<p class=hint>{t('You confirm the connection here; it then appears in the list below.')}</p></div>"
             + (f"<div class='card card-flush'><div class=card-head><h3 class=card-title>{t('Pending install links')}</h3></div>"
                f"<table class=table><tbody>{pending}</tbody></table></div>" if pending else "")

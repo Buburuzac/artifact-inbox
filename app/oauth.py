@@ -18,6 +18,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import time
@@ -52,8 +53,26 @@ CORS = {"Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS"}
 
 
-def base() -> str:
+def public_urls() -> list[str]:
+    """Addresses the inbox is published under: INBOX_BASE_URL first, then INBOX_EXTRA_URLS
+    (comma-separated) and the domain Coolify assigned (COOLIFY_URL)."""
+    extra = os.environ.get("INBOX_EXTRA_URLS", "").split(",") + [os.environ.get("COOLIFY_URL", "")]
+    urls = [ui.BASE_URL] + [u.strip().rstrip("/") for u in extra if u.strip().startswith(("https://", "http://"))]
+    return list(dict.fromkeys(urls))
+
+
+def base(host: str | None = None) -> str:
+    """Public URL matching the Host of the request, so a connector added under any published
+    address gets metadata, issuer and resource for that address. Unknown hosts get INBOX_BASE_URL."""
+    host = (host or "").lower()
+    for url in public_urls():
+        if urlsplit(url).netloc.lower() == host:
+            return url
     return ui.BASE_URL
+
+
+def _host(request: Request) -> str:
+    return request.headers.get("host", "")
 
 
 def _json(data, status: int = 200) -> JSONResponse:
@@ -64,21 +83,22 @@ def _error(error: str, description: str, status: int = 400) -> JSONResponse:
     return _json({"error": error, "error_description": description}, status)
 
 
-def challenge(error: str | None = None) -> bytes:
+def challenge(host: str, error: str | None = None) -> bytes:
     """WWW-Authenticate value for /mcp: where a client can get a token (RFC 9728)."""
     err = f'error="{error}", ' if error else ""
-    return f'Bearer {err}resource_metadata="{base()}/.well-known/oauth-protected-resource"'.encode()
+    return f'Bearer {err}resource_metadata="{base(host)}/.well-known/oauth-protected-resource"'.encode()
 
 
 # --- metadata
 
 def resource_metadata(request: Request) -> Response:
-    return _json({"resource": base() + "/mcp", "authorization_servers": [base()], "scopes_supported": [SCOPE],
+    b = base(_host(request))
+    return _json({"resource": b + "/mcp", "authorization_servers": [b], "scopes_supported": [SCOPE],
                   "bearer_methods_supported": ["header"], "resource_name": "Artifact inbox"})
 
 
 def server_metadata(request: Request) -> Response:
-    b = base()
+    b = base(_host(request))
     return _json({
         "issuer": b,
         "authorization_endpoint": b + "/oauth/authorize",
@@ -256,12 +276,12 @@ async def _validate(params: dict) -> tuple[dict, str]:
     return client, redirect_uri
 
 
-def _request_problem(params: dict):
+def _request_problem(params: dict, host: str):
     if params["response_type"] != "code":
         return "unsupported_response_type", "Only response_type=code is supported"
     if params["code_challenge_method"] != "S256" or not CHALLENGE_RE.match(params["code_challenge"]):
         return "invalid_request", "PKCE is required: code_challenge with method S256"
-    if params["resource"] and params["resource"].rstrip("/") not in (base() + "/mcp", base()):
+    if params["resource"] and params["resource"].rstrip("/") not in (base(host) + "/mcp", base(host)):
         return "invalid_target", f"Unknown resource: {params['resource']}"
     return None
 
@@ -284,7 +304,7 @@ async def authorize(request: Request) -> Response:
         client, redirect_uri = await _validate(params)
     except ValueError as exc:
         return _rejected(exc)
-    problem = _request_problem(params)
+    problem = _request_problem(params, _host(request))
     if problem:
         return _redirect_with(redirect_uri, {"error": problem[0], "error_description": problem[1],
                                              "state": params["state"]})

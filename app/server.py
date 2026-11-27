@@ -362,7 +362,8 @@ class Guard:
                 if not (admin or who):
                     mcp_path = path == "/mcp" or path.startswith("/mcp/")
                     return await self._json(send, 401, {"error": "missing or invalid bearer token"},
-                                            [(b"www-authenticate", oauth.challenge("invalid_token" if supplied else None)
+                                            [(b"www-authenticate", oauth.challenge(h.get(b"host", b"").decode("latin-1"),
+                                                                              "invalid_token" if supplied else None)
                                               if mcp_path else b'Bearer realm="artifact-inbox"')])
                 if int(h.get(b"content-length", b"0") or 0) > MAX_REQ:
                     return await self._json(send, 413, {"error": "file too large (limit 50 MB)"})

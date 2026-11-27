@@ -568,3 +568,17 @@ def test_oauth_rejects_bad_requests(client):
     assert client.post("/oauth/token", data={"grant_type": "authorization_code", "client_id": reg["client_id"],
                                              "client_secret": "wrong"}).status_code == 401
     assert client.get("/oauth/authorize", params={"client_id": "https://evil.example/client.json"}).status_code == 400
+
+
+def test_oauth_metadata_follows_published_host(client, monkeypatch):
+    monkeypatch.setenv("COOLIFY_URL", "https://art.example.org")
+    meta = client.get("/.well-known/oauth-protected-resource", headers={"Host": "art.example.org"}).json()
+    assert meta["resource"] == "https://art.example.org/mcp" and meta["authorization_servers"] == ["https://art.example.org"]
+    srv = client.get("/.well-known/oauth-authorization-server", headers={"Host": "art.example.org"}).json()
+    assert srv["issuer"] == "https://art.example.org"
+    r = client.post("/mcp", json={}, headers={"Host": "art.example.org"})
+    assert 'resource_metadata="https://art.example.org/' in r.headers["www-authenticate"]
+    # an unknown Host never steers the metadata elsewhere
+    other = client.get("/.well-known/oauth-protected-resource", headers={"Host": "evil.example"}).json()
+    assert other["resource"] == ui.BASE_URL + "/mcp"
+    assert "https://art.example.org/mcp" in client.get("/agents").text

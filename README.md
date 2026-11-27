@@ -105,6 +105,7 @@ Known limitations: one human user (no multi-user, no per-agent permissions beyon
 | `INBOX_CLAIM_TTL_MIN` | Minutes an install link stays valid (default 60) |
 | `INBOX_BASE_URL` | Public URL, used in returned links and the `/install` page (default `http://localhost:8000`) |
 | `INBOX_DATA_DIR` | Data directory inside the container (default `/data`) |
+| `INBOX_EXTRA_URLS` | Other public URLs of the same instance, comma-separated; OAuth metadata follows the host a client used (`COOLIFY_URL` is added automatically) |
 | `INBOX_LANG` | Web UI language: `en` (default) or `ru` |
 | `INBOX_TZ` | Time zone for dates in the web UI, e.g. `Europe/Warsaw` (default `UTC`) |
 
