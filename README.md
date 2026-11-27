@@ -28,7 +28,7 @@ to just answer in chat.
   Hand it to the agent ("install this: https://your-host/install?claim=..."); it swaps the link for its own token,
   and the inbox then labels everything it pushes with that name. Revoke one agent later without touching the others.
 - **Reads well**: PDFs in the browser's viewer, sanitised markdown, sandboxed interactive HTML (a pushed checklist
-  keeps its ticks), plain text. Dark mode and phone layout.
+  keeps its ticks), plain text. Phone layout, English or Russian UI (`INBOX_LANG`).
 - **Projects**: create folder-like projects, move artifacts between them from any list or artifact page, and browse each project independently. Agents can move an existing artifact without reuploading it.
 - **Share links**: create an expiring, revocable read-only link for one artifact; the secret token is stored only as a hash.
 - **Navigation**: a responsive sidebar for the inbox, projects, categories, agents and settings.
@@ -102,6 +102,8 @@ Known limitations: one human user (no multi-user, no per-agent permissions beyon
 | `INBOX_CLAIM_TTL_MIN` | Minutes an install link stays valid (default 60) |
 | `INBOX_BASE_URL` | Public URL, used in returned links and the `/install` page (default `http://localhost:8000`) |
 | `INBOX_DATA_DIR` | Data directory inside the container (default `/data`) |
+| `INBOX_LANG` | Web UI language: `en` (default) or `ru` |
+| `INBOX_TZ` | Time zone for dates in the web UI, e.g. `Europe/Warsaw` (default `UTC`) |
 
 Data lives in `./data` (`inbox.db` and `files/`). Back it up. Rotate the token: new value in `.env`,
 `docker compose up -d`, update each agent.

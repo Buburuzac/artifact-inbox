@@ -326,6 +326,14 @@ def _basic_ok(header: bytes, creds) -> bool:
     return hmac.compare_digest(user, creds[0]) & hmac.compare_digest(pw, creds[1])
 
 
+def _display_user(headers: dict, creds) -> str:
+    """Name shown in the sidebar. Display only, never used for access decisions."""
+    email = headers.get(b"cf-access-authenticated-user-email", b"").decode("latin-1").strip()
+    if email:
+        return email[:120]
+    return creds[0].decode("utf-8", "replace") if creds else ""
+
+
 class Guard:
     """Bearer auth for /mcp and /api, request-size cap, optional basic auth for the UI."""
 
@@ -356,13 +364,18 @@ class Guard:
                     return await self.app(scope, receive, send)
                 finally:
                     store.CURRENT_AGENT.reset(tok)
-            elif not (path in self.PUBLIC or path.startswith("/install/") or
+            elif not (path in self.PUBLIC or path.startswith(("/install/", "/static/")) or
                       (path.startswith("/s/") and scope["method"] in ("GET", "HEAD"))):
                 creds = _ui_creds()
                 got = h.get(b"authorization", b"")
                 if creds and not _basic_ok(got, creds):
                     return await self._json(send, 401, {"error": "authentication required"},
                                             [(b"www-authenticate", b'Basic realm="artifact-inbox", charset="UTF-8"')])
+                tok = ui.CURRENT_USER.set(_display_user(h, creds))
+                try:
+                    return await self.app(scope, receive, send)
+                finally:
+                    ui.CURRENT_USER.reset(tok)
         await self.app(scope, receive, send)
 
     @staticmethod

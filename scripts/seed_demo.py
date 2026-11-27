@@ -9,6 +9,7 @@ Uses only the standard library. Optional: INBOX_UI_USER / INBOX_UI_PASSWORD if t
 import base64
 import json
 import os
+import re
 import sys
 import urllib.parse
 import urllib.request
@@ -63,8 +64,11 @@ def mark_done(item_id):
     if os.environ.get("INBOX_UI_PASSWORD"):
         cred = f'{os.environ.get("INBOX_UI_USER", "admin")}:{os.environ["INBOX_UI_PASSWORD"]}'
         h["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+    # UI forms carry a per-instance token; read it from the item page like a browser would.
+    page = urllib.request.urlopen(urllib.request.Request(f"{BASE}/i/{item_id}", headers=h)).read().decode()
+    csrf = re.search(r"name=_csrf value='([0-9a-f]+)'", page).group(1)
     urllib.request.urlopen(urllib.request.Request(
-        f"{BASE}/i/{item_id}/done", urllib.parse.urlencode({"next": "/"}).encode(), h))
+        f"{BASE}/i/{item_id}/done", urllib.parse.urlencode({"next": "/", "_csrf": csrf}).encode(), h))
 
 
 VECTOR = """# Vector stores for a 50k-note knowledge base

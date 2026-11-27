@@ -457,3 +457,33 @@ def test_agents_ui(client, monkeypatch):
     assert client.get("/agents").status_code == 401
     assert client.post("/agents/new", data={"name": "x"}).status_code == 401
     assert _redeem(client, "z" * 43).status_code == 410
+
+
+def test_static_assets_are_public_and_versioned(client, monkeypatch):
+    monkeypatch.setenv("INBOX_UI_PASSWORD", "s3cret")
+    assert client.get("/").status_code == 401
+    css = client.get("/static/app.css")
+    assert css.status_code == 200 and "--side:" in css.text
+    assert client.get("/static/app.js").status_code == 200
+    monkeypatch.delenv("INBOX_UI_PASSWORD")
+    home = client.get("/").text
+    assert f"/static/app.css?v={ui.ASSET_V}" in home and "class=sidebar" in home
+
+
+def test_russian_ui_and_local_time(client, monkeypatch):
+    from app import i18n
+    from zoneinfo import ZoneInfo
+    monkeypatch.setattr(i18n, "LANG", "ru")
+    monkeypatch.setattr(i18n, "TZ", ZoneInfo("Europe/Warsaw"))
+    assert i18n.when("2026-07-01T10:00:00Z") == "01.07.2026 12:00"
+    home = client.get("/").text
+    assert "Непрочитанные" in home and "Unread" not in home and "<html lang=ru>" in home
+    assert "Агенты" in client.get("/agents").text
+
+
+def test_sidebar_shows_access_email_for_display_only(client, monkeypatch):
+    monkeypatch.setenv("INBOX_UI_PASSWORD", "s3cret")
+    hdr = {"Cf-Access-Authenticated-User-Email": "someone@example.com"}
+    assert client.get("/", headers=hdr).status_code == 401  # the header never grants access
+    basic = "Basic " + base64.b64encode(b"admin:s3cret").decode()
+    assert "someone@example.com" in client.get("/", headers={**hdr, "Authorization": basic}).text
