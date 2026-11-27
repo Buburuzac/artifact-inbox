@@ -53,3 +53,22 @@ Install links contain the claim code in the URL, so a proxy access log may recor
 so a leaked, already-used link is harmless; keep `INBOX_CLAIM_TTL_MIN` low if you log full URLs.
 Share URLs also contain secret tokens. Keep them out of public logs and chat history when possible; revoke a link
 from its artifact page if it is disclosed to the wrong person.
+
+## Coolify
+
+The image runs as a plain Coolify application (build pack *Docker Image*):
+
+- port `8000`, one persistent volume mounted at `/data`;
+- environment: `INBOX_API_TOKEN`, `INBOX_BASE_URL`, `INBOX_UI_PASSWORD` (or your own SSO in front), and optionally
+  `INBOX_LANG=ru`, `INBOX_TZ=Europe/Warsaw`;
+- health check path `/healthz` with host **`127.0.0.1`**, not `localhost`: in the Alpine image `localhost` resolves to
+  `::1`, where uvicorn does not listen, and the container never becomes healthy;
+- if TLS ends at Cloudflare (Tunnel), turn *Force HTTPS* off in Coolify, otherwise the redirect loops.
+
+Behind Cloudflare Access, the sidebar shows the signed-in email (`Cf-Access-Authenticated-User-Email`). That header is
+only displayed; it never grants access, so keep `INBOX_UI_PASSWORD` set or make sure the container is reachable only
+through Access. Agents need `/mcp`, `/api/*`, `/install*` and share links `/s/*` without Access (a bypass policy, a
+separate hostname, or the LAN address).
+
+To move an existing instance, stop the old container, copy its data volume into the new one
+(`docker run --rm -v old:/from:ro -v new:/to alpine cp -a /from/. /to/`), then deploy.
