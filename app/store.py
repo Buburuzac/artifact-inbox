@@ -271,9 +271,7 @@ def _validate_image(data: bytes, typ: str) -> str:
 
 
 def _detect_binary(data: bytes) -> str | None:
-    if data.startswith(b"PK\x03\x04"):
-        return _detect_office_zip(data)
-    elif data.startswith(olefile.MAGIC):
+    if data.startswith(olefile.MAGIC):
         try:
             with olefile.OleFileIO(io.BytesIO(data)) as document:
                 if document.exists("WordDocument"):
@@ -298,6 +296,8 @@ def _detect_binary(data: bytes) -> str | None:
 def detect_type(data: bytes, filename: str | None, declared: str | None, from_text: bool) -> str:
     """Identify binary formats from their contents and use filename hints for text."""
     declared = (declared or "").strip().lower() or None
+    if data.startswith(b"PK\x03\x04"):
+        return _detect_office_zip(data)
     if declared == "file":
         return "file"
     binary = _detect_binary(data)

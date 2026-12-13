@@ -70,7 +70,8 @@ def push_artifact(title: str, category: str = "general", content_base64: Optiona
       first and reuse an existing one instead of inventing a near-duplicate. Default "general".
     - filename: original file name, helps type detection (e.g. "report.pdf"). Never used as a storage path.
     - type: normally omit it. Unrecognized formats are stored as download-only files.
-      Set type to "file" to explicitly store the bytes for download.
+      Set type to "file" to request a download-only artifact. XLSX and DOCX are identified from
+      their contents even when type is "file".
     - summary: 1-2 sentences saying what the document is and why it matters.
     - source_agent: your own name (e.g. "claude-code", "hermes"). Always set it.
     - project_id: optional id of a project from list_projects; use it to file the artifact in that project.

@@ -102,10 +102,11 @@ def office_package(part, content_type):
     ("xlsx", "xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
     ("docx", "word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"),
 ])
-def test_office_artifact_download(client, typ, part, content_type):
+@pytest.mark.parametrize("declared_type", [None, "file"])
+def test_office_artifact_download(client, typ, part, content_type, declared_type):
     data = office_package(part, content_type)
     res = call(client, "push_artifact", {
-        "title": "Сверка", "content_base64": base64.b64encode(data).decode(),
+        "title": "Сверка", "content_base64": base64.b64encode(data).decode(), "type": declared_type,
     })["structuredContent"]
     assert res["type"] == typ
     iid = res["id"]

@@ -181,7 +181,8 @@ def project_options(projects: list[dict], current: str | None) -> str:
         for p in projects))
 
 
-TYPE_LABEL = {"pdf": "PDF", "markdown": "Markdown", "html": "HTML", "text": "TXT"}
+TYPE_LABEL = {"pdf": "PDF", "markdown": "Markdown", "html": "HTML", "text": "TXT",
+              "xls": "XLS", "xlsx": "XLSX", "doc": "DOC", "docx": "DOCX"}
 
 
 def _toggle(it: dict, nxt: str, compact: bool = True) -> str:
