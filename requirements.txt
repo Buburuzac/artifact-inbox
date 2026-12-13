@@ -7,3 +7,6 @@ nh3==0.3.7
 httpx==0.28.1
 tzdata==2026.6
 pyjwt[crypto]==2.15.1
+olefile==0.47
+defusedxml==0.7.1
+pillow==13.0.0

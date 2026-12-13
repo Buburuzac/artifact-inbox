@@ -321,6 +321,11 @@ def _reader(it: dict, notice: str = "") -> Response:
         view = (f"<iframe id=htmlview class=viewer sandbox='allow-scripts' allow='clipboard-write' "
                 f"src='{raw}' title='{e(it['title'])}'></iframe>")
         extra = BRIDGE.replace("__ID__", it["id"]).replace("__CSRF__", CSRF_TOKEN)
+    elif it["type"] in store.IMAGE_MIME:
+        view = (f"<img src='{raw}' alt='{e(it['title'])}' "
+                "style='max-width:100%;height:auto'>")
+    elif it["type"] == "file" or it["type"] in store.OFFICE_MIME:
+        view = ""
     else:
         text = path.read_text("utf-8", errors="replace")
         view = (f"<div class=doc>{render_markdown(text)}</div>" if it["type"] == "markdown"
@@ -464,14 +469,14 @@ def raw(request: Request) -> Response:
 
 def _raw_response(it: dict, download: bool = False, shared: bool = False) -> Response:
     path = store.file_for(it)
-    ctype = {"pdf": "application/pdf", "html": "text/html; charset=utf-8",
-             "markdown": "text/plain; charset=utf-8", "text": "text/plain; charset=utf-8"}[it["type"]]
+    ctype = store.MIME[it["type"]]
+    download = download or it["type"] == "file" or it["type"] in store.OFFICE_MIME
     safe = "".join(ch if ch.isalnum() or ch in "-_ ." else "_" for ch in it["title"])[:80].strip() or "item"
-    fallback = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "-_ .") else "_"
-                       for ch in safe).strip(" ._") or "item"
-    ext = store.EXT[it["type"]]
-    disposition = (f"{'attachment' if download else 'inline'}; filename=\"{fallback}.{ext}\"; "
-                   f"filename*=UTF-8''{urllib.parse.quote(f'{safe}.{ext}', safe='')}")
+    filename = it["download_name"] or f"{safe}.{store.EXT[it['type']]}"
+    fallback = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "-_ .") else "_" for ch in filename)
+    disposition = f"{'attachment' if download else 'inline'}; filename=\"{fallback}\""
+    if filename != fallback:
+        disposition += f"; filename*=UTF-8''{urllib.parse.quote(filename, safe='')}"
     headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store",
                "Content-Disposition": disposition, "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex"}
     if it["type"] != "pdf":
@@ -508,6 +513,11 @@ def shared_reader(request: Request) -> Response:
         view = f"<embed class=viewer src='{raw_url}#view=FitH' type='application/pdf'>"
     elif it["type"] == "html":
         view = f"<iframe class=viewer sandbox='allow-scripts' src='{raw_url}' title='{e(it['title'])}'></iframe>"
+    elif it["type"] in store.IMAGE_MIME:
+        view = (f"<img src='{raw_url}' alt='{e(it['title'])}' "
+                "style='max-width:100%;height:auto'>")
+    elif it["type"] == "file" or it["type"] in store.OFFICE_MIME:
+        view = ""
     else:
         content = store.file_for(it).read_text("utf-8", errors="replace")
         view = (f"<div class=doc>{render_markdown(content)}</div>" if it["type"] == "markdown"

@@ -1,9 +1,11 @@
 import base64
+import io
 import json
 import os
 import re
 import sys
 import tempfile
+import zipfile
 
 import pytest
 
@@ -76,12 +78,90 @@ def test_pdf_sniffing(client):
     assert r.json()["type"] == "pdf"
     # claims pdf but is not
     r = client.post("/api/push", headers=AUTH, data={"title": "Fake"}, files={"file": ("a.pdf", b"hello")})
-    assert r.status_code == 415
+    assert r.status_code == 201 and r.json()["type"] == "file"
     # binary garbage
     r = client.post("/api/push", headers=AUTH, data={"title": "Bin"}, files={"file": ("a.bin", b"\x00\x01\xff\xfe")})
-    assert r.status_code == 415
-    raw = client.get(f"/raw/{store.list_items('all')[0]['id']}")
+    assert r.status_code == 201 and r.json()["type"] == "file"
+    raw = client.get(f"/raw/{r.json()['id']}")
     assert raw.headers["x-content-type-options"] == "nosniff"
+
+
+def office_package(part, content_type):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            f'<Override PartName="/{part}" ContentType="{content_type}"/></Types>',
+        )
+        archive.writestr(part, "<document/>")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(("typ", "part", "content_type"), [
+    ("xlsx", "xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+    ("docx", "word/document.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"),
+])
+def test_office_artifact_download(client, typ, part, content_type):
+    data = office_package(part, content_type)
+    res = call(client, "push_artifact", {
+        "title": "Сверка", "content_base64": base64.b64encode(data).decode(),
+    })["structuredContent"]
+    assert res["type"] == typ
+    iid = res["id"]
+    assert "Download" in client.get(f"/i/{iid}").text
+    raw = client.get(f"/raw/{iid}")
+    assert raw.content == data
+    assert raw.headers["content-type"] == store.OFFICE_MIME[typ]
+    assert raw.headers["content-disposition"].startswith("attachment; ")
+    assert "filename*=UTF-8''" in raw.headers["content-disposition"]
+    assert raw.headers["content-disposition"].endswith(f".{typ}")
+
+
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+)
+
+
+@pytest.mark.parametrize(("filename", "data"), [
+    ("broken.png", PNG[:8]),
+    ("bad-checksum.png", PNG[:45] + bytes([PNG[45] ^ 1]) + PNG[46:]),
+    ("book.xlsx", b"plain text"),
+    ("report.json", b'{"report": true}'),
+    ("image.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+    ("photo.jpg", b"plain text"),
+    ("book.xlsm", office_package("xl/workbook.xml", "application/vnd.ms-excel.sheet.macroEnabled.main+xml")),
+    ("letter.docm", office_package("word/document.xml", "application/vnd.ms-word.document.macroEnabled.main+xml")),
+])
+def test_download_only_artifact(client, filename, data):
+    response = client.post("/api/push", headers=AUTH, data={"title": "Invalid"},
+                           files={"file": (filename, data)})
+    assert response.status_code == 201 and response.json()["type"] == "file"
+    iid = response.json()["id"]
+    page = client.get(f"/i/{iid}")
+    assert "Download" in page.text and f"<img src='/raw/{iid}'" not in page.text
+    raw = client.get(f"/raw/{iid}")
+    assert raw.content == data
+    assert raw.headers["content-type"] == "application/octet-stream"
+    assert raw.headers["content-disposition"] == f'attachment; filename="{filename}"'
+
+
+def test_image_artifact_preview_and_update(client):
+    data = PNG
+    result = client.post("/api/push", headers=AUTH, data={"title": "Image"},
+                         files={"file": ("unknown", data)})
+    assert result.status_code == 201
+    iid = result.json()["id"]
+    page = client.get(f"/i/{iid}")
+    assert f"<img src='/raw/{iid}'" in page.text
+    assert "img-src 'self'" in page.headers["content-security-policy"]
+    raw = client.get(f"/raw/{iid}")
+    assert raw.content == data and raw.headers["content-type"] == "image/png"
+    assert raw.headers["content-disposition"] == 'inline; filename="Image.png"'
+
+    result = call(client, "update_artifact", {"id": iid, "content_text": "# Updated"})
+    assert result["structuredContent"]["type"] == "markdown"
+    assert "<h1>Updated</h1>" in client.get(f"/i/{iid}").text
 
 
 def test_size_limit(client, monkeypatch):
@@ -161,8 +241,16 @@ def test_mcp_tools_flow(client):
     out = res["structuredContent"]
     assert out["type"] == "pdf" and out["link"].endswith("/i/" + out["id"]) and not res.get("isError")
     iid = out["id"]
-    res = call(client, "push_artifact", {"title": "Bad", "content_base64": base64.b64encode(b"zz\x00").decode()})
-    assert res["isError"] and "415" in res["content"][0]["text"]
+    res = call(client, "push_artifact", {"title": "Binary", "content_base64": base64.b64encode(b"zz\x00").decode()})
+    assert res["structuredContent"]["type"] == "file"
+    updated = call(client, "update_artifact", {
+        "id": res["structuredContent"]["id"], "filename": "bundle.tar.gz", "content_base64": base64.b64encode(b"archive\x00").decode(),
+        "type": "file",
+    })
+    assert updated["structuredContent"]["type"] == "file"
+    download = client.get(f"/raw/{updated['structuredContent']['id']}")
+    assert download.content == b"archive\x00"
+    assert download.headers["content-disposition"] == 'attachment; filename="bundle.tar.gz"'
     res = call(client, "push_artifact", {"title": "Two", "content_text": "a", "url": "http://x"})
     assert res["isError"]
     call(client, "push_artifact", {"title": "Md", "category": "research", "content_text": "# Hi"})

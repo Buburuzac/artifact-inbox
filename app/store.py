@@ -3,27 +3,60 @@ import base64
 import binascii
 import contextvars
 import hashlib
+import io
 import ipaddress
 import os
 import secrets
 import socket
+import struct
 import sqlite3
 import threading
 import time
 import urllib.parse
 import uuid
+import zipfile
 from pathlib import Path
+from xml.etree.ElementTree import ParseError
 
 import httpx
+import olefile
+from defusedxml import ElementTree
+from defusedxml.common import DefusedXmlException
+from PIL import Image
 
 DATA_DIR = Path(os.environ.get("INBOX_DATA_DIR", "/data"))
 FILES_DIR = DATA_DIR / "files"
 DB_PATH = DATA_DIR / "inbox.db"
 MAX_BYTES = 50 * 1024 * 1024
-TYPES = ("pdf", "markdown", "html", "text")
-EXT = {"pdf": "pdf", "markdown": "md", "html": "html", "text": "txt"}
-BY_EXT = {".pdf": "pdf", ".md": "markdown", ".markdown": "markdown",
-          ".html": "html", ".htm": "html", ".txt": "text"}
+IMAGE_MIME = {
+    "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp",
+    "bmp": "image/bmp", "tiff": "image/tiff", "ico": "image/vnd.microsoft.icon",
+}
+OFFICE_MIME = {
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+MIME = {
+    "pdf": "application/pdf", "html": "text/html; charset=utf-8",
+    "markdown": "text/plain; charset=utf-8", "text": "text/plain; charset=utf-8",
+    "file": "application/octet-stream", **OFFICE_MIME, **IMAGE_MIME,
+}
+TYPES = tuple(MIME)
+EXT = {typ: typ for typ in TYPES}
+EXT.update(markdown="md", text="txt", jpeg="jpg", file="bin")
+BY_EXT = {".md": "markdown", ".markdown": "markdown", ".html": "html", ".htm": "html", ".txt": "text"}
+IMAGE_SIGNATURES = (
+    (b"\xff\xd8\xff", "jpeg"), (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"GIF87a", "gif"), (b"GIF89a", "gif"), (b"BM", "bmp"),
+    (b"II*\x00", "tiff"), (b"MM\x00*", "tiff"), (b"\x00\x00\x01\x00", "ico"),
+)
+OFFICE_PARTS = {
+    "/xl/workbook.xml": ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+    "/word/document.xml": ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"),
+}
+PACKAGE_TYPES = "{http://schemas.openxmlformats.org/package/2006/content-types}"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
   id TEXT PRIMARY KEY,
@@ -33,6 +66,7 @@ CREATE TABLE IF NOT EXISTS items (
   summary TEXT,
   type TEXT NOT NULL,
   file_path TEXT NOT NULL,
+  download_name TEXT,
   size INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   done INTEGER NOT NULL DEFAULT 0,
@@ -128,7 +162,10 @@ def init() -> None:
     with db() as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+        c.execute("BEGIN IMMEDIATE")
         columns = {r[1] for r in c.execute("PRAGMA table_info(items)")}
+        if "download_name" not in columns:
+            c.execute("ALTER TABLE items ADD COLUMN download_name TEXT")
         if "project_id" not in columns:
             c.execute("ALTER TABLE items ADD COLUMN project_id TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS items_project_created ON items(project_id, created_at DESC)")
@@ -199,24 +236,80 @@ def _is_text(data: bytes) -> bool:
     return True
 
 
-def detect_type(data: bytes, filename: str | None, declared: str | None, from_text: bool) -> str:
-    """Sniff the real type. PDFs are identified by magic bytes, never by extension."""
-    declared = (declared or "").strip().lower() or None
-    if declared and declared not in TYPES:
-        raise PushError(415, f"unsupported type {declared!r}; use one of: {', '.join(TYPES)}")
+def _detect_office_zip(data: bytes) -> str:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            manifest = archive.getinfo("[Content_Types].xml")
+            if manifest.file_size <= 1024 * 1024:
+                root = ElementTree.fromstring(archive.read(manifest))
+                if root.tag == f"{PACKAGE_TYPES}Types":
+                    parts = [
+                        (part.attrib.get("PartName"), part.attrib.get("ContentType"))
+                        for part in root.findall(f"{PACKAGE_TYPES}Override")
+                        if part.attrib.get("PartName") in OFFICE_PARTS
+                    ]
+                    if len(parts) == 1:
+                        part_name, content_type = parts[0]
+                        typ, expected_type = OFFICE_PARTS[part_name]
+                        if content_type == expected_type and archive.getinfo(part_name[1:]).file_size:
+                            return typ
+    except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile, ParseError, DefusedXmlException):
+        pass
+    return "file"
+
+
+def _validate_image(data: bytes, typ: str) -> str:
+    formats = [typ.upper()]
+    try:
+        with Image.open(io.BytesIO(data), formats=formats) as image:
+            image.verify()
+        with Image.open(io.BytesIO(data), formats=formats) as image:
+            image.load()
+    except (OSError, ValueError, SyntaxError, EOFError, struct.error, Image.DecompressionBombError):
+        return "file"
+    return typ
+
+
+def _detect_binary(data: bytes) -> str | None:
+    if data.startswith(b"PK\x03\x04"):
+        return _detect_office_zip(data)
+    elif data.startswith(olefile.MAGIC):
+        try:
+            with olefile.OleFileIO(io.BytesIO(data)) as document:
+                if document.exists("WordDocument"):
+                    return "doc"
+                if document.exists("Workbook") or document.exists("Book"):
+                    return "xls"
+        except (OSError, ValueError):
+            pass
+        return "file"
+    elif data.startswith(b"RIFF") and data[8:16] in (b"WEBPVP8 ", b"WEBPVP8L", b"WEBPVP8X"):
+        return _validate_image(data, "webp")
+    else:
+        for signature, typ in IMAGE_SIGNATURES:
+            if data.startswith(signature) and (typ not in ("bmp", "gif") or not _is_text(data)):
+                return _validate_image(data, typ)
+
     if b"%PDF-" in data[:1024]:
-        if declared and declared != "pdf":
-            raise PushError(415, f"content is a PDF but type={declared!r} was declared")
         return "pdf"
-    if declared == "pdf" or os.path.splitext(filename or "")[1].lower() == ".pdf":
-        raise PushError(415, "named/declared as PDF but content has no %PDF- magic bytes")
+    return None
+
+
+def detect_type(data: bytes, filename: str | None, declared: str | None, from_text: bool) -> str:
+    """Identify binary formats from their contents and use filename hints for text."""
+    declared = (declared or "").strip().lower() or None
+    if declared == "file":
+        return "file"
+    binary = _detect_binary(data)
+    if binary:
+        return binary if declared in (None, binary) else "file"
     if not _is_text(data):
-        raise PushError(415, "unsupported content: not a PDF and not UTF-8 text")
+        return "file"
     if declared:
-        return declared
+        return declared if declared in BY_EXT.values() else "file"
     ext = os.path.splitext(filename or "")[1].lower()
-    if ext in BY_EXT and BY_EXT[ext] != "pdf":
-        return BY_EXT[ext]
+    if ext:
+        return BY_EXT.get(ext, "file")
     if not from_text:
         head = data[:2048].lstrip().lower()
         if head.startswith((b"<!doctype html", b"<html")):
@@ -259,6 +352,14 @@ def fetch_url(url: str) -> tuple[bytes, str]:
     raise PushError(400, "too many redirects")
 
 
+def _download_name(typ: str, filename: str | None) -> str | None:
+    if typ != "file" or not filename:
+        return None
+    basename = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(ch for ch in basename if ch.isprintable()).strip()[-255:]
+    return name if name not in ("", ".", "..") else None
+
+
 def add_item(*, title, category=None, data: bytes, filename=None, declared_type=None,
              summary=None, source_agent=None, project_id=None, from_text=False) -> dict:
     title = " ".join(str(title or "").split())[:300]
@@ -276,10 +377,10 @@ def add_item(*, title, category=None, data: bytes, filename=None, declared_type=
     row = (item_id, title, norm_category(category),
            " ".join(str(CURRENT_AGENT.get() or source_agent or "").split())[:80] or "unknown",
            (str(summary).strip()[:1000] or None) if summary else None,
-           typ, path.name, len(data), now(), project_id)
+           typ, path.name, _download_name(typ, filename), len(data), now(), project_id)
     with _lock, db() as c:
-        c.execute("INSERT INTO items(id,title,category,source_agent,summary,type,file_path,size,created_at,project_id)"
-                  " VALUES (?,?,?,?,?,?,?,?,?,?)", row)
+        c.execute("INSERT INTO items(id,title,category,source_agent,summary,type,file_path,download_name,size,created_at,project_id)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
     return get_item(item_id)
 
 
@@ -303,9 +404,9 @@ def update_item(item_id, *, data: bytes, filename=None, declared_type=None, titl
     new_title = " ".join(str(title or "").split())[:300] or it["title"]
     new_summary = (str(summary).strip()[:1000] or None) if summary else it["summary"]
     with _lock, db() as c:
-        c.execute("UPDATE items SET title=?,category=?,summary=?,type=?,file_path=?,size=?,project_id=? WHERE id=?",
+        c.execute("UPDATE items SET title=?,category=?,summary=?,type=?,file_path=?,download_name=?,size=?,project_id=? WHERE id=?",
                   (new_title, norm_category(category) if category else it["category"], new_summary,
-                   typ, path.name, len(data), project_id if project_id is not None else it["project_id"], item_id))
+                   typ, path.name, _download_name(typ, filename), len(data), project_id if project_id is not None else it["project_id"], item_id))
     return get_item(item_id)
 
 

@@ -31,7 +31,7 @@ to just answer in chat.
   Hand it to the agent ("install this: https://your-host/install?claim=..."); it swaps the link for its own token,
   and the inbox then labels everything it pushes with that name. Revoke one agent later without touching the others.
 - **Reads well**: PDFs in the browser's viewer, sanitised markdown, sandboxed interactive HTML (a pushed checklist
-  keeps its ticks), plain text. Phone layout, English or Russian UI (`INBOX_LANG`).
+  keeps its ticks), plain text and inline images. Excel, Word and other files can be downloaded. Phone layout, English or Russian UI (`INBOX_LANG`).
 - **Projects**: create folder-like projects, move artifacts between them from any list or artifact page, and browse each project independently. Agents can move an existing artifact without reuploading it.
 - **Share links**: create an expiring, revocable read-only link for one artifact; the secret token is stored only as a hash.
 - **Navigation**: a responsive sidebar for the inbox, projects, categories, agents and settings.
@@ -84,7 +84,9 @@ Basic auth has no lockout or rate limiting, so use a long password and serve it 
 What the app does enforce:
 
 - Constant-time token compare; fails closed if `INBOX_API_TOKEN` is unset.
-- PDFs recognised by `%PDF-` magic bytes, not file names; binary non-PDF content rejected (415); 50 MB cap (413).
+- Binary formats are identified by their contents. Recognized files include PDF, XLS/XLSX, DOC/DOCX,
+  JPEG, PNG, GIF, WebP, BMP, TIFF and ICO. Other files are available for download with their original
+  filename when supplied. Uploads are capped at 50 MB (413).
 - Files stored under random ids; user-supplied names never touch the disk.
 - Markdown rendered with raw HTML disabled, then sanitised (nh3). HTML items run in
   `<iframe sandbox="allow-scripts">` with a CSP that blocks network access; `/raw/<id>` sends `CSP: sandbox`.

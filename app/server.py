@@ -13,6 +13,11 @@ from starlette.responses import JSONResponse, Response
 
 from . import agents, agents_ui, cf_access, oauth, store, ui
 
+ArtifactType = Literal[
+    "pdf", "markdown", "html", "text", "xls", "xlsx", "doc", "docx",
+    "jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "file",
+]
+
 TOKEN = os.environ.get("INBOX_API_TOKEN", "").encode()
 BASE_URL = ui.BASE_URL
 MAX_REQ = store.MAX_BYTES * 4 // 3 + 1024 * 1024  # base64 inflation + JSON envelope
@@ -45,7 +50,7 @@ def _err(e: store.PushError):
 @mcp.tool()
 def push_artifact(title: str, category: str = "general", content_base64: Optional[str] = None,
                   content_text: Optional[str] = None, url: Optional[str] = None,
-                  filename: Optional[str] = None, type: Optional[Literal["pdf", "markdown", "html", "text"]] = None,
+                  filename: Optional[str] = None, type: Optional[ArtifactType] = None,
                   summary: Optional[str] = None, source_agent: Optional[str] = None,
                   project_id: Optional[str] = None) -> dict:
     """Save a finished document into the user's artifact inbox (inbox.example.com) so they can read it later.
@@ -64,8 +69,8 @@ def push_artifact(title: str, category: str = "general", content_base64: Optiona
     - category: short lowercase label such as research, finance, jobs, server, drafts. Call list_categories
       first and reuse an existing one instead of inventing a near-duplicate. Default "general".
     - filename: original file name, helps type detection (e.g. "report.pdf"). Never used as a storage path.
-    - type: pdf | markdown | html | text. Normally omit it; PDFs are detected by magic bytes, other
-      types by filename or content. Set it only to force markdown/html/text.
+    - type: normally omit it. Unrecognized formats are stored as download-only files.
+      Set type to "file" to explicitly store the bytes for download.
     - summary: 1-2 sentences saying what the document is and why it matters.
     - source_agent: your own name (e.g. "claude-code", "hermes"). Always set it.
     - project_id: optional id of a project from list_projects; use it to file the artifact in that project.
@@ -93,7 +98,7 @@ def push_artifact(title: str, category: str = "general", content_base64: Optiona
 @mcp.tool()
 def update_artifact(id: str, content_base64: Optional[str] = None, content_text: Optional[str] = None,
                     url: Optional[str] = None, filename: Optional[str] = None,
-                    type: Optional[Literal["pdf", "markdown", "html", "text"]] = None,
+                    type: Optional[ArtifactType] = None,
                     title: Optional[str] = None, category: Optional[str] = None,
                     summary: Optional[str] = None, project_id: Optional[str] = None) -> dict:
     """Replace the content of an item you already pushed, keeping its id, link, done state and (for HTML)

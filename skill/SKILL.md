@@ -83,8 +83,10 @@ Fields: `file` (required), `title`, `category`, `project_id` (from `list_project
 
 ## Tool reference
 
-Provide exactly one content source to `push_artifact`. Limit 50 MB. PDFs are detected by their `%PDF-` bytes, not
-by the file name.
+Provide exactly one content source to `push_artifact`. Limit 50 MB. Recognized binary formats include PDF,
+Excel (XLS/XLSX), Word (DOC/DOCX), JPEG, PNG, GIF, WebP, BMP, TIFF and ICO. Send the original file bytes
+as `content_base64` and provide its filename. The server detects binary formats from their contents.
+Other files are stored for download with their original filename when supplied.
 
 **list_categories()** - call before every push.
 ```
@@ -159,7 +161,6 @@ delete_item(id="a01c...")  ->  {"deleted":true,"id":"a01c..."}
 |---|---|---|
 | `401` / "missing or invalid bearer token" | Wrong or missing token | Check the `Authorization: Bearer` header. Ask the user for the current token; do not guess or retry in a loop. |
 | `413` / "file too large (limit 50 MB)" | Over 50 MB | Shrink or split the document (compress images, send a summary PDF) and push again. |
-| `415` / "unsupported content" or "no %PDF- magic bytes" | Not a PDF/UTF-8 text/markdown/HTML | Push a real PDF, or send the text as `content_text`/markdown. Do not rename files to fake a type. |
 | `400` | Missing title, bad base64, not exactly one content source, refused URL | Fix the arguments named in the message and retry once. |
 | `404` | Unknown item id | Run `list_items` to find the correct id. |
 
