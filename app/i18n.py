@@ -11,6 +11,10 @@ except Exception:  # unknown zone or no tz database: fall back to UTC
 LANG = "ru" if os.environ.get("INBOX_LANG", "en").lower().startswith("ru") else "en"
 
 RU = {
+    "Preview unavailable. Download the original file to view it.": "Предпросмотр недоступен. Скачайте оригинал для просмотра.",
+    "Preview shows up to 12 sheets and the first 50 rows and 20 columns per sheet.":
+        "В предпросмотре до 12 листов и первые 50 строк и 20 столбцов каждого листа.",
+    "Preview shows an excerpt of the document.": "В предпросмотре показан фрагмент документа.",
     # Navigation
     "Artifact inbox": "Артефакты",
     "agent artifacts": "документы от агентов",

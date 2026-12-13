@@ -2,7 +2,7 @@ FROM python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf5
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 INBOX_DATA_DIR=/data
 WORKDIR /srv
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN apk add --no-cache antiword && pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY docs ./docs
 COPY skill ./skill

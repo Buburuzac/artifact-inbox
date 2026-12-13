@@ -16,7 +16,7 @@ from starlette.responses import FileResponse, HTMLResponse, RedirectResponse, Re
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from . import i18n, store
+from . import i18n, office_preview, store
 from .i18n import t
 
 CURRENT_USER: contextvars.ContextVar[str] = contextvars.ContextVar("inbox_ui_user", default="")
@@ -325,7 +325,9 @@ def _reader(it: dict, notice: str = "") -> Response:
     elif it["type"] in store.IMAGE_MIME:
         view = (f"<img src='{raw}' alt='{e(it['title'])}' "
                 "style='max-width:100%;height:auto'>")
-    elif it["type"] == "file" or it["type"] in store.OFFICE_MIME:
+    elif it["type"] in store.OFFICE_MIME:
+        view = office_preview.render(store.file_for(it), it["type"])
+    elif it["type"] == "file":
         view = ""
     else:
         text = path.read_text("utf-8", errors="replace")
@@ -517,7 +519,9 @@ def shared_reader(request: Request) -> Response:
     elif it["type"] in store.IMAGE_MIME:
         view = (f"<img src='{raw_url}' alt='{e(it['title'])}' "
                 "style='max-width:100%;height:auto'>")
-    elif it["type"] == "file" or it["type"] in store.OFFICE_MIME:
+    elif it["type"] in store.OFFICE_MIME:
+        view = office_preview.render(store.file_for(it), it["type"])
+    elif it["type"] == "file":
         view = ""
     else:
         content = store.file_for(it).read_text("utf-8", errors="replace")

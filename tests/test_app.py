@@ -119,6 +119,42 @@ def test_office_artifact_download(client, typ, part, content_type, declared_type
     assert raw.headers["content-disposition"].endswith(f".{typ}")
 
 
+def test_office_previews(client):
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    workbook.active.title = "Totals"
+    workbook.active["A1"] = "<script>Preview</script>"
+    workbook.active["A51"] = "Out of preview"
+    sheet_data = io.BytesIO()
+    workbook.save(sheet_data)
+    word_data = io.BytesIO()
+    with zipfile.ZipFile(word_data, "w") as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-'
+            'officedocument.wordprocessingml.document.main+xml"/></Types>',
+        )
+        archive.writestr("word/document.xml",
+                         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                         '<w:body><w:p><w:r><w:t>&lt;script&gt;Preview&lt;/script&gt;</w:t></w:r></w:p>'
+                         '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Word cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+                         '</w:body></w:document>')
+
+    for typ, data, expected in (("xlsx", sheet_data, "Totals"), ("docx", word_data, "Word cell")):
+        response = client.post("/api/push", headers=AUTH, data={"title": "Preview test"},
+                               files={"file": (f"preview.{typ}", data.getvalue())})
+        assert response.status_code == 201
+        iid = response.json()["id"]
+        _, token = store.create_share(iid, "day")
+        for url in (f"/i/{iid}", f"/s/{token}"):
+            page = client.get(url).text
+            assert expected in page and "&lt;script&gt;Preview&lt;/script&gt;" in page
+            assert "<script>Preview</script>" not in page and "Out of preview" not in page
+        assert client.get(f"/raw/{iid}").content == data.getvalue()
+
+
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
 )

@@ -31,7 +31,7 @@ to just answer in chat.
   Hand it to the agent ("install this: https://your-host/install?claim=..."); it swaps the link for its own token,
   and the inbox then labels everything it pushes with that name. Revoke one agent later without touching the others.
 - **Reads well**: PDFs in the browser's viewer, sanitised markdown, sandboxed interactive HTML (a pushed checklist
-  keeps its ticks), plain text and inline images. Excel, Word and other files can be downloaded. Phone layout, English or Russian UI (`INBOX_LANG`).
+  keeps its ticks), plain text and inline images. Excel and Word have an inline preview and can be downloaded. Phone layout, English or Russian UI (`INBOX_LANG`).
 - **Projects**: create folder-like projects, move artifacts between them from any list or artifact page, and browse each project independently. Agents can move an existing artifact without reuploading it.
 - **Share links**: create an expiring, revocable read-only link for one artifact; the secret token is stored only as a hash.
 - **Navigation**: a responsive sidebar for the inbox, projects, categories, agents and settings.

@@ -267,6 +267,7 @@ pre.snippet { background: #0f172a; color: #e2e8f0; padding: 10px 12px; border-ra
 .js .item-move .nojs { display: none; }
 .viewer { width: 100%; height: 78vh; border: 1px solid var(--border); border-radius: var(--radius); background: #fff; display: block; }
 .doc { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px 28px; overflow-wrap: anywhere; font-size: 15px; line-height: 1.6; }
+.office-grid { overflow-x: auto; }
 .doc img { max-width: 100%; }
 .doc pre { overflow: auto; background: #f5f7fa; padding: 12px; border-radius: 8px; font-family: var(--mono); font-size: 13px; }
 .doc table { border-collapse: collapse; }
