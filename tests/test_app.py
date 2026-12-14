@@ -926,3 +926,82 @@ def test_concurrent_expected_version_only_commits_once(client):
     assert failure["structuredContent"]["current_version"] == 2
     assert [row["version"] for row in store.versions(iid)] == [2, 1]
     assert store.source_text(store.item_version(iid, 1)) == "start"
+
+
+def test_html_append_anchors_ignore_comments_scripts_and_templates(client):
+    source = ('<body><!-- </footer> --><script>const s = "</footer>";</script>'
+              '<template><footer id="notes">Template</footer></template>'
+              '<footer id="notes">Visible</footer></body>')
+    iid = call(client, "push_artifact", {
+        "title": "HTML anchors", "content_text": source, "type": "html",
+    })["structuredContent"]["id"]
+    args = {"id": iid, "content": "<p>Added</p>", "expected_version": 1}
+    missing = call(client, "append_section", dict(args, before="</aside>"))
+    assert missing["isError"]
+    assert call(client, "get_item", {"id": iid})["structuredContent"]["version"] == 1
+    assert call(client, "append_section", dict(args, before="</footer>"))["structuredContent"]["version"] == 2
+    raw = call(client, "get_content", {"id": iid, "format": "raw"})["structuredContent"]["content"]
+    assert raw == source.replace("Visible</footer>", "Visible\n\n<p>Added</p>\n\n</footer>")
+    assert call(client, "append_section", dict(args, before="#notes", expected_version=2))["structuredContent"]["version"] == 3
+
+
+def test_extracted_html_table_preserves_literal_pipes(client):
+    from markdown_it import MarkdownIt
+
+    source = ("<table><tr><th>Left | right</th><th>Value</th></tr>"
+              "<tr><td><code>A | B</code></td><td>12</td></tr></table>")
+    iid = call(client, "push_artifact", {
+        "title": "Pipe table", "content_text": source, "type": "html",
+    })["structuredContent"]["id"]
+    markdown = call(client, "get_content", {"id": iid})["structuredContent"]["content"]
+    rendered = MarkdownIt("commonmark").enable("table").render(markdown)
+    assert rendered.count("<th>") == rendered.count("<td>") == 2
+    assert "<th>Left | right</th>" in rendered
+    assert "<td><code>A | B</code></td>" in rendered and "<td>12</td>" in rendered
+
+
+def test_search_reports_pending_index_without_extracting_on_request(client):
+    import asyncio
+
+    iid = call(client, "push_artifact", {
+        "title": "Legacy zircon title", "summary": "Legacy garnet summary",
+        "category": "index-migration", "content_text": "migrated heliotrope",
+    })["structuredContent"]["id"]
+    with store.db() as c:
+        rev = c.execute("SELECT revision_id FROM item_versions WHERE item_id=?", (iid,)).fetchone()[0]
+        c.execute("UPDATE item_versions SET extracted=NULL WHERE revision_id=?", (rev,))
+        c.execute("DELETE FROM item_search WHERE rowid=?", (rev,))
+    store.init()
+    store.init()
+
+    def search(query, **filters):
+        return call(client, "search", {"query": query, "category": "index-migration", **filters})["structuredContent"]
+
+    for query in ("zircon", "garnet"):
+        result = search(query)
+        assert result["indexing_pending"] is True
+        assert [row["id"] for row in result["items"]] == [iid]
+    assert search("heliotrope")["items"] == []
+    assert search("zircon", status="done")["indexing_pending"] is False
+    assert store.item_version(iid)["extracted"] is None
+
+    asyncio.run(server._backfill_search(asyncio.Event()))
+    result = search("heliotrope")
+    assert result["indexing_pending"] is False
+    assert [row["id"] for row in result["items"]] == [iid]
+
+
+def test_upgrade_reindexes_old_markdown_table_cache(client):
+    iid = call(client, "push_artifact", {
+        "title": "Old table cache", "type": "html",
+        "content_text": "<table><tr><th>Label</th></tr><tr><td>Red | blue</td></tr></table>",
+    })["structuredContent"]["id"]
+    with store.db() as c:
+        c.execute("PRAGMA user_version=0")
+        c.execute("UPDATE item_versions SET extracted='| Red | blue |' WHERE item_id=?", (iid,))
+    store.init()
+    assert store.item_version(iid)["extracted"] is None
+    content = call(client, "get_content", {"id": iid})["structuredContent"]["content"]
+    assert r"| Red \| blue |" in content
+    store.init()
+    assert store.item_version(iid)["extracted"] == content

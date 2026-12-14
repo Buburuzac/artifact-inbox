@@ -151,7 +151,7 @@ Use `type` ("markdown", "html", "text") only to force a type; HTML is shown sand
 **list_items(status?, category?, project_id?, limit?, offset?, source_agent?, updated_since?)** lists newest
 first. Use `status="all"` to include documents the human already marked done. `updated_since` takes an ISO
 8601 timestamp with timezone. `search` includes all statuses by default and finds word prefixes in titles,
-summaries and extracted content.
+summaries and extracted content. If `indexing_pending` is true, some older document bodies are still being indexed.
 ```
 list_items(status="unread", category="finance", limit=10)  ->  {"items":[{"id":"a01c...","title":"...","link":"..."}],"count":1}
 ```

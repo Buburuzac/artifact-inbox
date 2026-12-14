@@ -76,14 +76,16 @@ append_section(id="<result id>", content="<h2>Update</h2><p>Reviewed the figures
   `source_agent`, `project_id` or `updated_since` (ISO 8601 timestamp with timezone).
 - **Read.** Both `text` and `markdown` give extracted text with Markdown tables from HTML and Office documents.
   Text extraction supports HTML, Markdown, plain text, PDF with a text layer, DOCX and XLSX. It runs once per
-  version and is cached in SQLite. Older items are extracted on first read or search. An unsupported, empty
+  version and is cached in SQLite. Upgraded items are indexed in the background or on first read. When
+  `indexing_pending` is true, search includes titles and summaries while some document bodies are still pending.
+  An unsupported, empty
   or oversized extraction returns an explanation. For more pages, use `next_offset` and send the returned
   `version` with each request to read the same revision. `raw` returns original UTF-8 source for HTML, Markdown
   and text. For binaries, `raw` returns `download_url` and `expires_at` when signed downloads are configured.
   Download with `curl --fail "$DOWNLOAD_URL" -o report.pdf` within ten minutes.
 - **Edit.** Use `edit_artifact(id, edits, expected_version)` for unique exact replacements in HTML, Markdown or
-  text. Changes commit together. `append_section` accepts HTML or Markdown and an optional literal anchor
-  (for example `</footer>`) or an HTML element ID written as `#notes`. Supply the version from the read to both
+  text. Changes commit together. `append_section` accepts HTML or Markdown and an optional anchor. Use a tag such as `</footer>` or an
+  element ID such as `#notes` for HTML, or a unique literal for Markdown. Supply the version from the read to both
   tools. A version conflict returns `current_version`; reread the document before editing it again.
 - **History.** `get_item` returns authorship and version. List older revisions with `list_versions(id)`, inspect
   them with `get_content(id, version=...)` and restore the file with

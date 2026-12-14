@@ -4,6 +4,7 @@ import base64
 import hmac
 import json
 import os
+from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
 from pydantic import BaseModel
@@ -233,14 +234,16 @@ async def get_content(id: str, format: Literal["text", "markdown", "raw"] = "tex
 async def search(query: str, category: str | None = None, project_id: str | None = None,
            source_agent: str | None = None, status: Literal["unread", "done", "all"] = "all",
            limit: int = 20) -> dict:
-    """Search titles, summaries and extracted document text. All words match by prefix, case-insensitively."""
+    """Search titles, summaries and extracted document text by case-insensitive word prefix.
+    If indexing_pending is true, some matching documents' bodies are still being indexed.
+    """
     try:
-        rows = await run_in_threadpool(store.search, query, category, project_id, source_agent, status, limit)
+        rows, indexing_pending = await run_in_threadpool(store.search, query, category, project_id, source_agent, status, limit)
     except store.PushError as exc:
         raise _err(exc)
     for row in rows:
         row["snippets"] = [row.pop("fragment")]
-    return {"items": rows, "count": len(rows)}
+    return {"items": rows, "count": len(rows), "indexing_pending": indexing_pending}
 
 
 class Replacement(BaseModel):
@@ -265,8 +268,8 @@ async def edit_artifact(id: str, edits: list[Replacement], expected_version: int
 @mcp.tool(structured_output=False)
 async def append_section(id: str, content: str, format: Literal["html", "markdown"] = "html",
                    before: str | None = None, expected_version: int | None = None) -> dict | CallToolResult:
-    """Add a section to a matching HTML or Markdown document. before is a unique literal anchor or HTML
-    element ID (with optional # prefix). HTML defaults to insertion before the closing body tag. Pass the version you read.
+    """Add a section to a matching HTML or Markdown document. before is a unique HTML tag, an HTML element ID (with optional # prefix), or a literal in Markdown.
+    HTML defaults to insertion before the closing body tag. Pass the version you read.
     """
     agents.require_write()
     try:
@@ -573,9 +576,34 @@ class Guard:
         await send({"type": "http.response.body", "body": body})
 
 
+async def _backfill_search(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        batch = await run_in_threadpool(store.pending_index_batch)
+        if not batch:
+            return
+        for item_id, version in batch:
+            if stop.is_set():
+                return
+            await run_in_threadpool(store.index_document, item_id, version)
+
+
 def build():
     store.init()
-    app = mcp.streamable_http_app()  # Starlette app, owns the MCP session-manager lifespan
+    app = mcp.streamable_http_app()
+    mcp_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with mcp_lifespan(app) as state:
+            stop = asyncio.Event()
+            worker = asyncio.create_task(_backfill_search(stop))
+            try:
+                yield state
+            finally:
+                stop.set()
+                await worker
+
+    app.router.lifespan_context = lifespan
     app.router.routes.extend(ui.routes)
     from starlette.routing import Route
     app.router.routes.extend(agents_ui.routes)

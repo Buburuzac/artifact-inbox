@@ -24,11 +24,18 @@ class ExtractionError(Exception):
     pass
 
 
+class TableMarkdownConverter(MarkdownConverter):
+    def convert_td(self, el, text, parent_tags):
+        return super().convert_td(el, text.replace("|", r"\|"), parent_tags)
+
+    convert_th = convert_td
+
+
 def _html(source: str) -> str:
     soup = BeautifulSoup(source, "html.parser")
     for node in soup.select("head, style, script, template, noscript, svg, [hidden]"):
         node.decompose()
-    return MarkdownConverter(
+    return TableMarkdownConverter(
         heading_style="ATX", table_infer_header=True, strip=["a", "img"],
     ).convert_soup(soup).strip()
 

@@ -1,4 +1,5 @@
 """Source-preserving edits for text artifacts."""
+import re
 from html.parser import HTMLParser
 
 from . import store
@@ -27,10 +28,16 @@ def replace(item_id, edits, expected_version):
 
 
 class _Anchors(HTMLParser):
-    def __init__(self, source, section_id):
+    CDATA_CONTENT_ELEMENTS = (*HTMLParser.CDATA_CONTENT_ELEMENTS, "textarea", "title")
+
+    def __init__(self, source, before=None):
         super().__init__(convert_charrefs=False)
-        self.section_id = section_id
-        self.ids = []
+        self.section_id = before.removeprefix("#") if before and not before.startswith("<") else None
+        self.start_tag = before if before and re.match(r"<[A-Za-z]", before) else None
+        closing = re.fullmatch(r"</([A-Za-z][\w:-]*)\s*>", before or "")
+        self.end_tag = closing[1].lower() if closing else None
+        self.matches = []
+        self.template_depth = 0
         self.end = {"body": [], "html": []}
         self.source = source
         self.line = 1
@@ -46,10 +53,21 @@ class _Anchors(HTMLParser):
         return self.line_start + column
 
     def handle_starttag(self, tag, attrs):
-        if self.section_id is not None and ("id", self.section_id) in attrs:
-            self.ids.append(self._offset())
+        if not self.template_depth and (
+            (self.section_id is not None and ("id", self.section_id) in attrs)
+            or (self.start_tag is not None and self.get_starttag_text() == self.start_tag)
+        ):
+            self.matches.append(self._offset())
+        if tag == "template":
+            self.template_depth += 1
 
     def handle_endtag(self, tag):
+        if self.template_depth:
+            if tag == "template":
+                self.template_depth -= 1
+            return
+        if tag == self.end_tag:
+            self.matches.append(self._offset())
         if tag in self.end:
             self.end[tag].append(self._offset())
 
@@ -61,20 +79,18 @@ def append(item_id, content, format, before, expected_version):
     if format != row["type"]:
         raise store.PushError(415, "section format must match the artifact type")
     index = len(source)
-    if before is not None:
-        # Prefer an element ID over a literal with the same spelling inside an attribute.
-        ids = _Anchors(source, before.removeprefix("#")).ids if format == "html" and before else []
-        if ids or (format == "html" and before.startswith("#")):
-            if len(ids) != 1:
-                raise store.PushError(409, "HTML id must match exactly one element")
-            index = ids[0]
+    if format == "html":
+        anchors = _Anchors(source, before)
+        if before is not None:
+            if len(anchors.matches) != 1:
+                raise store.PushError(409, "HTML anchor must match exactly one tag or element ID")
+            index = anchors.matches[0]
         else:
-            index = _unique(source, before)
-    elif format == "html":
-        anchors = _Anchors(source, None).end
-        endings = anchors["body"] or anchors["html"]
-        if endings:
-            index = endings[-1]
+            endings = anchors.end["body"] or anchors.end["html"]
+            if endings:
+                index = endings[-1]
+    elif before is not None:
+        index = _unique(source, before)
     result = source[:index] + "\n\n" + content + "\n\n" + source[index:]
     return store.update_item(item_id, data=result.encode(), text_edit=True,
                              expected_version=row["version"])

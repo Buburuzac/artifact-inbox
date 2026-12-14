@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS item_versions (
   extraction_error TEXT,
   UNIQUE(item_id, version)
 );
+CREATE INDEX IF NOT EXISTS item_versions_pending ON item_versions(revision_id)
+  WHERE extracted IS NULL AND extraction_error IS NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS item_search USING fts5(
   title, summary, body, tokenize='unicode61 remove_diacritics 2'
 );
@@ -221,6 +223,19 @@ def init() -> None:
             c.execute("UPDATE items SET created_by=source_agent, updated_by=source_agent, updated_at=created_at")
             c.execute("""INSERT INTO item_versions(item_id,version,title,type,file_path,download_name,size,updated_at,updated_by)
                           SELECT id,version,title,type,file_path,download_name,size,updated_at,updated_by FROM items""")
+        if c.execute("PRAGMA user_version").fetchone()[0] < 1:
+            # Previously extracted HTML tables could contain unescaped Markdown separators.
+            c.execute("""DELETE FROM item_search WHERE rowid IN (
+                         SELECT revision_id FROM item_versions
+                         WHERE type IN ('html','markdown') AND instr(extracted,'|') > 0)""")
+            c.execute("""UPDATE item_versions SET extracted=NULL
+                         WHERE type IN ('html','markdown') AND instr(extracted,'|') > 0""")
+            c.execute("PRAGMA user_version=1")
+        c.execute("""INSERT INTO item_search(rowid,title,summary,body)
+                     SELECT v.revision_id,i.title,COALESCE(i.summary,''),''
+                     FROM item_versions v JOIN items i ON i.id=v.item_id AND i.version=v.version
+                     LEFT JOIN item_search s ON s.rowid=v.revision_id
+                     WHERE v.extracted IS NULL AND v.extraction_error IS NULL AND s.rowid IS NULL""")
         c.execute("CREATE INDEX IF NOT EXISTS items_project_created ON items(project_id, created_at DESC)")
         if "expires_at" not in {r[1] for r in c.execute("PRAGMA table_info(agents)")}:
             # Set only for OAuth access tokens, which are short-lived and rotated by refresh.
@@ -620,6 +635,7 @@ def extracted_version(row) -> dict:
                          (body, message, row["revision_id"], row["item_id"])).rowcount:
                 current = _require_item(c, row["item_id"])
                 if current["version"] == row["version"]:
+                    c.execute("DELETE FROM item_search WHERE rowid=?", (row["revision_id"],))
                     _index(c, row["revision_id"], current["title"], current["summary"], body)
         return dict(row, extracted=body, extraction_error=message)
 
@@ -718,6 +734,24 @@ def list_items(status="unread", category=None, project_id=None, limit=50, offset
         return [dict(r) for r in c.execute(sql, (*args, max(1, min(int(limit), 500)), max(0, int(offset))))]
 
 
+def pending_index_batch(limit=4):
+    with db() as c:
+        return c.execute(
+            """SELECT v.item_id,v.version FROM item_versions v
+               JOIN items i ON i.id=v.item_id AND i.version=v.version
+               WHERE v.extracted IS NULL AND v.extraction_error IS NULL
+               ORDER BY v.revision_id LIMIT ?""", (limit,),
+        ).fetchall()
+
+
+def index_document(item_id, version):
+    try:
+        extracted_version(item_version(item_id, version))
+    except PushError as exc:
+        if exc.status != 404:
+            raise
+
+
 def search(query, category=None, project_id=None, source_agent=None, status="all", limit=20):
     terms = re.findall(r"[^\W_]+", query, flags=re.UNICODE)
     if not terms or len(query) > 500 or len(terms) > 30:
@@ -727,16 +761,6 @@ def search(query, category=None, project_id=None, source_agent=None, status="all
     filters = (" AND " + " AND ".join(where)) if where else ""
     joins = """FROM item_versions v JOIN items ON items.id=v.item_id AND items.version=v.version
                LEFT JOIN projects ON projects.id=items.project_id"""
-    # Prime pre-migration items lazily, scoped to the requested filters.
-    with db() as c:
-        pending = c.execute(f"""SELECT v.item_id,v.version {joins}
-                                WHERE v.extracted IS NULL AND v.extraction_error IS NULL {filters}""", args).fetchall()
-    for row in pending:
-        try:
-            extracted_version(item_version(row["item_id"], row["version"]))
-        except PushError as exc:
-            if exc.status != 404:
-                raise
     sql = f"""SELECT items.id,items.title,items.category,items.project_id,projects.name AS project,
                      items.updated_at,items.source_agent,
                      snippet(item_search,-1,'[',']',' … ',24) AS fragment
@@ -744,7 +768,12 @@ def search(query, category=None, project_id=None, source_agent=None, status="all
               WHERE item_search MATCH ? {filters}
               ORDER BY bm25(item_search,5.0,2.0,1.0), items.updated_at DESC, items.id LIMIT ?"""
     with db() as c:
-        return [dict(r) for r in c.execute(sql, (expression, *args, max(1, min(limit, 100))))]
+        c.execute("BEGIN")
+        pending = c.execute(f"""SELECT 1 {joins}
+                                 WHERE v.extracted IS NULL AND v.extraction_error IS NULL {filters}
+                                 LIMIT 1""", args).fetchone()
+        rows = [dict(r) for r in c.execute(sql, (expression, *args, max(1, min(limit, 100))))]
+    return rows, pending is not None
 
 
 def categories(status="all") -> list[dict]:
