@@ -5,7 +5,9 @@ import contextvars
 import hashlib
 import io
 import ipaddress
+import math
 import os
+import re
 import secrets
 import socket
 import struct
@@ -15,6 +17,8 @@ import time
 import urllib.parse
 import uuid
 import zipfile
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
@@ -23,6 +27,8 @@ import olefile
 from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 from PIL import Image
+
+from . import extract
 
 DATA_DIR = Path(os.environ.get("INBOX_DATA_DIR", "/data"))
 FILES_DIR = DATA_DIR / "files"
@@ -108,6 +114,38 @@ CREATE TABLE IF NOT EXISTS claims (
   used_at TEXT
 );
 CREATE INDEX IF NOT EXISTS items_done_created ON items(done, created_at DESC);
+CREATE TABLE IF NOT EXISTS item_versions (
+  revision_id INTEGER PRIMARY KEY,
+  item_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  type TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  download_name TEXT,
+  size INTEGER NOT NULL,
+  updated_at TEXT NOT NULL,
+  updated_by TEXT NOT NULL,
+  extracted TEXT,
+  extraction_error TEXT,
+  UNIQUE(item_id, version)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS item_search USING fts5(
+  title, summary, body, tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS item_relations (
+  item_id TEXT NOT NULL,
+  parent_id TEXT NOT NULL,
+  PRIMARY KEY(item_id, parent_id)
+);
+CREATE INDEX IF NOT EXISTS item_relations_parent ON item_relations(parent_id);
+CREATE TABLE IF NOT EXISTS item_comments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id TEXT NOT NULL,
+  text TEXT NOT NULL,
+  author TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS item_comments_item ON item_comments(item_id, id);
 CREATE TABLE IF NOT EXISTS oauth_clients (
   client_id TEXT PRIMARY KEY,
   secret_hash TEXT,
@@ -134,6 +172,7 @@ CREATE TABLE IF NOT EXISTS oauth_grants (
 );
 """
 _lock = threading.Lock()
+_extract_lock = threading.Lock()
 # Name of the per-agent token that authenticated the current request (None for the admin token).
 # When set it overrides any client-supplied source_agent.
 CURRENT_AGENT: contextvars.ContextVar = contextvars.ContextVar("current_agent", default=None)
@@ -145,6 +184,12 @@ class PushError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
+
+
+class VersionConflict(PushError):
+    def __init__(self, version: int):
+        super().__init__(409, f"version conflict; current_version={version}")
+        self.current_version = version
 
 
 def now() -> str:
@@ -168,10 +213,21 @@ def init() -> None:
             c.execute("ALTER TABLE items ADD COLUMN download_name TEXT")
         if "project_id" not in columns:
             c.execute("ALTER TABLE items ADD COLUMN project_id TEXT")
+        if "version" not in columns:
+            c.execute("ALTER TABLE items ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+            c.execute("ALTER TABLE items ADD COLUMN created_by TEXT")
+            c.execute("ALTER TABLE items ADD COLUMN updated_by TEXT")
+            c.execute("ALTER TABLE items ADD COLUMN updated_at TEXT")
+            c.execute("UPDATE items SET created_by=source_agent, updated_by=source_agent, updated_at=created_at")
+            c.execute("""INSERT INTO item_versions(item_id,version,title,type,file_path,download_name,size,updated_at,updated_by)
+                          SELECT id,version,title,type,file_path,download_name,size,updated_at,updated_by FROM items""")
         c.execute("CREATE INDEX IF NOT EXISTS items_project_created ON items(project_id, created_at DESC)")
         if "expires_at" not in {r[1] for r in c.execute("PRAGMA table_info(agents)")}:
             # Set only for OAuth access tokens, which are short-lived and rotated by refresh.
             c.execute("ALTER TABLE agents ADD COLUMN expires_at TEXT")
+        for table in ("agents", "claims"):
+            if "can_write" not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN can_write INTEGER NOT NULL DEFAULT 1")
 
 
 def norm_category(v) -> str:
@@ -218,10 +274,12 @@ def delete_project(project_id: str) -> bool:
         return c.execute("DELETE FROM projects WHERE id=?", (project_id,)).rowcount > 0
 
 
-def _project_id(project_id) -> str | None:
+def _project_id(project_id, connection=None) -> str | None:
     if project_id is None or project_id == "":
         return None
-    if not get_project(str(project_id)):
+    project = (get_project(str(project_id)) if connection is None else
+               connection.execute("SELECT 1 FROM projects WHERE id=?", (str(project_id),)).fetchone())
+    if not project:
         raise PushError(400, "no such project")
     return str(project_id)
 
@@ -360,54 +418,251 @@ def _download_name(typ: str, filename: str | None) -> str | None:
     return name if name not in ("", ".", "..") else None
 
 
+def _validate_content(data: bytes) -> None:
+    if not data:
+        raise PushError(400, "empty content")
+    if len(data) > MAX_BYTES:
+        raise PushError(413, "file too large (limit 50 MB)")
+
+
+@contextmanager
+def _stored_file(filename: str, data: bytes):
+    """Keep immutable bytes only after the transaction referencing them commits."""
+    path = FILES_DIR / filename
+    stream = path.open("xb")
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        directory = os.open(FILES_DIR, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        yield
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _index(c, revision_id, title, summary, body):
+    c.execute("INSERT INTO item_search(rowid,title,summary,body) VALUES(?,?,?,?)",
+              (revision_id, title, summary or "", body or ""))
+
+
+def _save_version(c, it, extracted, error):
+    revision = c.execute(
+        """INSERT INTO item_versions(item_id,version,title,type,file_path,download_name,size,
+                                     updated_at,updated_by,extracted,extraction_error)
+           VALUES(:id,:version,:title,:type,:file_path,:download_name,:size,
+                  :updated_at,:updated_by,:extracted,:error)""",
+        dict(it, extracted=extracted, error=error),
+    )
+    _index(c, revision.lastrowid, it["title"], it["summary"], extracted)
+
+
+def _set_relations(c, item_id, based_on):
+    if based_on is None:
+        return
+    if len(based_on) > 100:
+        raise PushError(400, "based_on accepts up to 100 ids")
+    parents = list(dict.fromkeys(based_on))
+    for parent in parents:
+        if parent == item_id or not c.execute("SELECT 1 FROM items WHERE id=?", (parent,)).fetchone():
+            raise PushError(400, f"invalid based_on item: {parent}")
+    c.execute("DELETE FROM item_relations WHERE item_id=?", (item_id,))
+    c.executemany("INSERT INTO item_relations(item_id,parent_id) VALUES(?,?)",
+                  ((item_id, parent) for parent in parents))
+
+
 def add_item(*, title, category=None, data: bytes, filename=None, declared_type=None,
-             summary=None, source_agent=None, project_id=None, from_text=False) -> dict:
+             summary=None, source_agent=None, project_id=None, from_text=False, based_on=None) -> dict:
     title = " ".join(str(title or "").split())[:300]
     if not title:
         raise PushError(400, "title is required")
-    if not data:
-        raise PushError(400, "empty content")
-    if len(data) > MAX_BYTES:
-        raise PushError(413, "file too large (limit 50 MB)")
-    project_id = _project_id(project_id)
+    _validate_content(data)
     typ = detect_type(data, filename, declared_type, from_text)
+    extracted, error = extract.extract(data, typ)
     item_id = uuid.uuid4().hex
-    path = FILES_DIR / f"{item_id}.{EXT[typ]}"  # random name; user-supplied names never touch disk
-    path.write_bytes(data)
-    row = (item_id, title, norm_category(category),
-           " ".join(str(CURRENT_AGENT.get() or source_agent or "").split())[:80] or "unknown",
-           (str(summary).strip()[:1000] or None) if summary else None,
-           typ, path.name, _download_name(typ, filename), len(data), now(), project_id)
-    with _lock, db() as c:
-        c.execute("INSERT INTO items(id,title,category,source_agent,summary,type,file_path,download_name,size,created_at,project_id)"
-                  " VALUES (?,?,?,?,?,?,?,?,?,?,?)", row)
-    return get_item(item_id)
+    filename_on_disk = f"{item_id}.{EXT[typ]}"
+    source = " ".join(str(CURRENT_AGENT.get() or source_agent or "").split())[:80] or "unknown"
+    actor = CURRENT_AGENT.get() or "admin"
+    stamp = now()
+    it = dict(id=item_id, title=title, category=norm_category(category), source_agent=source,
+              summary=(str(summary).strip()[:1000] or None) if summary else None,
+              type=typ, file_path=filename_on_disk, download_name=_download_name(typ, filename),
+              size=len(data), created_at=stamp, created_by=actor, updated_at=stamp, updated_by=actor,
+              version=1, done=0, done_at=None)
+    with _stored_file(filename_on_disk, data), _lock, db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        it["project_id"] = _project_id(project_id, c)
+        c.execute("""INSERT INTO items(id,title,category,source_agent,summary,type,file_path,download_name,size,
+                                       created_at,project_id,created_by,updated_at,updated_by,version)
+                     VALUES (:id,:title,:category,:source_agent,:summary,:type,:file_path,:download_name,:size,
+                             :created_at,:project_id,:created_by,:updated_at,:updated_by,:version)""", it)
+        _set_relations(c, item_id, based_on)
+        _save_version(c, it, extracted, error)
+    return it
+
+
+def _require_item(c, item_id, expected_version=None) -> dict:
+    row = c.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+    if row is None:
+        raise PushError(404, "no such item")
+    if expected_version is not None and row["version"] != expected_version:
+        raise VersionConflict(row["version"])
+    return dict(row)
+
+
+def _advance(c, it, extracted, error):
+    c.execute("""DELETE FROM item_search WHERE rowid IN
+                 (SELECT revision_id FROM item_versions WHERE item_id=:id AND version=:version)""", it)
+    it.update(version=it["version"] + 1, updated_at=now(), updated_by=CURRENT_AGENT.get() or "admin")
+    c.execute("""UPDATE items SET title=:title,category=:category,summary=:summary,type=:type,file_path=:file_path,
+                    download_name=:download_name,size=:size,project_id=:project_id,version=:version,
+                    updated_at=:updated_at,updated_by=:updated_by WHERE id=:id""", it)
+    _save_version(c, it, extracted, error)
 
 
 def update_item(item_id, *, data: bytes, filename=None, declared_type=None, title=None, category=None,
-                summary=None, project_id=None, from_text=False) -> dict:
-    """Replace an item's content in place. Keeps id/link, done flag and saved page state."""
-    it = get_item(item_id)
-    if not it:
-        raise PushError(404, "no such item")
-    if not data:
-        raise PushError(400, "empty content")
-    if len(data) > MAX_BYTES:
-        raise PushError(413, "file too large (limit 50 MB)")
-    if project_id is not None:
-        project_id = _project_id(project_id)
-    typ = detect_type(data, filename, declared_type, from_text)
-    path = FILES_DIR / f"{item_id}.{EXT[typ]}"
-    path.write_bytes(data)
-    if path.name != it["file_path"]:
-        (FILES_DIR / it["file_path"]).unlink(missing_ok=True)
-    new_title = " ".join(str(title or "").split())[:300] or it["title"]
-    new_summary = (str(summary).strip()[:1000] or None) if summary else it["summary"]
+                summary=None, project_id=None, from_text=False, expected_version=None, based_on=None,
+                text_edit=False) -> dict:
+    """Replace content while preserving the previous version and the item's identity."""
+    with db() as c:
+        current = _require_item(c, item_id, expected_version)
+    _validate_content(data)
+    typ = current["type"] if text_edit else detect_type(data, filename, declared_type, from_text)
+    extracted, error = extract.extract(data, typ)
+    filename_on_disk = f"{item_id}-{uuid.uuid4().hex}.{EXT[typ]}"
+    with _stored_file(filename_on_disk, data), _lock, db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        it = _require_item(c, item_id, expected_version)
+        new_project = _project_id(project_id, c) if project_id is not None else it["project_id"]
+        it.update(title=" ".join(str(title or "").split())[:300] or it["title"],
+                  category=norm_category(category) if category else it["category"],
+                  summary=(str(summary).strip()[:1000] or None) if summary else it["summary"],
+                  type=typ, file_path=filename_on_disk, download_name=_download_name(typ, filename),
+                  size=len(data), project_id=new_project)
+        _set_relations(c, item_id, based_on)
+        _advance(c, it, extracted, error)
+    return it
+
+
+def _version_row(c, item_id, version=None):
+    if version is None:
+        version = _require_item(c, item_id)["version"]
+    row = c.execute("SELECT * FROM item_versions WHERE item_id=? AND version=?", (item_id, version)).fetchone()
+    if not row:
+        raise PushError(404, "no such item version")
+    return dict(row)
+
+
+def item_version(item_id, version=None) -> dict:
+    with db() as c:
+        c.execute("BEGIN")
+        return _version_row(c, item_id, version)
+
+
+def versions(item_id, limit=20, offset=0) -> list[dict]:
+    with db() as c:
+        _require_item(c, item_id)
+        return [dict(row) for row in c.execute(
+            """SELECT version,title,type,size,updated_by,updated_at FROM item_versions
+               WHERE item_id=? ORDER BY version DESC LIMIT ? OFFSET ?""",
+            (item_id, max(1, min(limit, 100)), max(0, offset)),
+        )]
+
+
+def restore_version(item_id, version, expected_version) -> dict:
+    old = extracted_version(item_version(item_id, version))
     with _lock, db() as c:
-        c.execute("UPDATE items SET title=?,category=?,summary=?,type=?,file_path=?,download_name=?,size=?,project_id=? WHERE id=?",
-                  (new_title, norm_category(category) if category else it["category"], new_summary,
-                   typ, path.name, _download_name(typ, filename), len(data), project_id if project_id is not None else it["project_id"], item_id))
-    return get_item(item_id)
+        c.execute("BEGIN IMMEDIATE")
+        it = _require_item(c, item_id, expected_version)
+        it.update({key: old[key] for key in ("type", "file_path", "download_name", "size")})
+        _advance(c, it, old["extracted"], old["extraction_error"])
+    return it
+
+
+def _read_bytes(row) -> bytes:
+    try:
+        return file_for(row).read_bytes()
+    except FileNotFoundError:
+        raise PushError(404, "document file unavailable") from None
+
+
+def source_text(row) -> str:
+    if row["type"] not in extract.TEXT_TYPES:
+        raise PushError(415, "source is only available as text for HTML, Markdown and plain text")
+    return _read_bytes(row).decode("utf-8")
+
+
+def extracted_version(row) -> dict:
+    if row["extracted"] is not None or row["extraction_error"] is not None:
+        return row
+    with _extract_lock:
+        row = item_version(row["item_id"], row["version"])
+        if row["extracted"] is not None or row["extraction_error"] is not None:
+            return row
+        try:
+            data = _read_bytes(row)
+        except PushError as error:
+            body, message = None, str(error)
+        else:
+            typ = row["type"]
+            if typ == "file" and data.startswith(b"PK\x03\x04"):
+                typ = _detect_office_zip(data)
+            body, message = extract.extract(data, typ)
+        with _lock, db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("""UPDATE item_versions SET extracted=?,extraction_error=?
+                            WHERE revision_id=? AND item_id=? AND extracted IS NULL AND extraction_error IS NULL""",
+                         (body, message, row["revision_id"], row["item_id"])).rowcount:
+                current = _require_item(c, row["item_id"])
+                if current["version"] == row["version"]:
+                    _index(c, row["revision_id"], current["title"], current["summary"], body)
+        return dict(row, extracted=body, extraction_error=message)
+
+
+def editable_version(item_id, expected_version=None):
+    row = item_version(item_id)
+    if expected_version is not None and row["version"] != expected_version:
+        raise VersionConflict(row["version"])
+    return row, source_text(row)
+
+
+def add_comment(item_id, text, author=None) -> dict:
+    text = text.strip()
+    if not text or len(text) > 10_000:
+        raise PushError(400, "comment must contain 1–10000 characters")
+    with _lock, db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        _require_item(c, item_id)
+        row = c.execute(
+            """INSERT INTO item_comments(item_id,text,author,created_at) VALUES(?,?,?,?)
+               RETURNING id,item_id,text,author,created_at""",
+            (item_id, text, CURRENT_AGENT.get() or author or "admin", now()),
+        ).fetchone()
+    return dict(row)
+
+
+def list_comments(item_id, limit=50, offset=0):
+    with db() as c:
+        _require_item(c, item_id)
+        return [dict(row) for row in c.execute(
+            "SELECT id,item_id,text,author,created_at FROM item_comments WHERE item_id=? ORDER BY id LIMIT ? OFFSET ?",
+            (item_id, max(1, min(limit, 200)), max(0, offset)),
+        )]
+
+
+def relations(item_id):
+    with db() as c:
+        return {
+            "based_on": [row[0] for row in c.execute(
+                "SELECT parent_id FROM item_relations WHERE item_id=? ORDER BY parent_id", (item_id,))],
+            "derived": [row[0] for row in c.execute(
+                "SELECT item_id FROM item_relations WHERE parent_id=? ORDER BY item_id", (item_id,))],
+        }
 
 
 def decode_b64(s: str) -> bytes:
@@ -426,26 +681,70 @@ def get_item(item_id: str) -> dict | None:
     return dict(r) if r else None
 
 
-def list_items(status="unread", category=None, project_id=None, limit=50, offset=0, sort="recent") -> list[dict]:
+def _filters(status, category, project_id, source_agent, updated_since=None):
     where, args = [], []
-    if status == "unread":
-        where.append("done=0")
-    elif status == "done":
-        where.append("done=1")
+    if status in ("unread", "done"):
+        where.append("items.done=?")
+        args.append(int(status == "done"))
     elif status not in ("all", None, ""):
         raise PushError(400, "status must be unread, done or all")
-    if category:
-        where.append("category=?")
-        args.append(norm_category(category))
-    if project_id:
-        where.append("project_id=?")
-        args.append(str(project_id))
+    for column, value in (("category", norm_category(category) if category else None),
+                          ("project_id", project_id), ("source_agent", source_agent)):
+        if value:
+            where.append(f"items.{column}=?")
+            args.append(value)
+    if updated_since:
+        try:
+            since = datetime.fromisoformat(updated_since)
+            if since.tzinfo is None:
+                raise ValueError
+            # Stored timestamps have second precision. Round up for an inclusive comparison.
+            stamp = datetime.fromtimestamp(math.ceil(since.timestamp()), timezone.utc)
+            args.append(stamp.isoformat(timespec="seconds").replace("+00:00", "Z"))
+        except (ValueError, OverflowError, OSError):
+            raise PushError(400, "updated_since must be an ISO 8601 timestamp with timezone") from None
+        where.append("items.updated_at>=?")
+    return where, args
+
+
+def list_items(status="unread", category=None, project_id=None, limit=50, offset=0, sort="recent",
+               source_agent=None, updated_since=None) -> list[dict]:
+    where, args = _filters(status, category, project_id, source_agent, updated_since)
     order = "items.category ASC, items.created_at DESC" if sort == "category" else "items.created_at DESC, items.rowid DESC"
     sql = ("SELECT items.*, projects.name AS project_name FROM items "
            "LEFT JOIN projects ON projects.id=items.project_id" + (" WHERE " + " AND ".join(where) if where else ""))
     sql += f" ORDER BY {order} LIMIT ? OFFSET ?"
     with db() as c:
         return [dict(r) for r in c.execute(sql, (*args, max(1, min(int(limit), 500)), max(0, int(offset))))]
+
+
+def search(query, category=None, project_id=None, source_agent=None, status="all", limit=20):
+    terms = re.findall(r"[^\W_]+", query, flags=re.UNICODE)
+    if not terms or len(query) > 500 or len(terms) > 30:
+        raise PushError(400, "search requires 1–30 words in at most 500 characters")
+    expression = " AND ".join(f'"{term}"*' for term in terms)
+    where, args = _filters(status, category, project_id, source_agent)
+    filters = (" AND " + " AND ".join(where)) if where else ""
+    joins = """FROM item_versions v JOIN items ON items.id=v.item_id AND items.version=v.version
+               LEFT JOIN projects ON projects.id=items.project_id"""
+    # Prime pre-migration items lazily, scoped to the requested filters.
+    with db() as c:
+        pending = c.execute(f"""SELECT v.item_id,v.version {joins}
+                                WHERE v.extracted IS NULL AND v.extraction_error IS NULL {filters}""", args).fetchall()
+    for row in pending:
+        try:
+            extracted_version(item_version(row["item_id"], row["version"]))
+        except PushError as exc:
+            if exc.status != 404:
+                raise
+    sql = f"""SELECT items.id,items.title,items.category,items.project_id,projects.name AS project,
+                     items.updated_at,items.source_agent,
+                     snippet(item_search,-1,'[',']',' … ',24) AS fragment
+              {joins} JOIN item_search ON item_search.rowid=v.revision_id
+              WHERE item_search MATCH ? {filters}
+              ORDER BY bm25(item_search,5.0,2.0,1.0), items.updated_at DESC, items.id LIMIT ?"""
+    with db() as c:
+        return [dict(r) for r in c.execute(sql, (expression, *args, max(1, min(limit, 100))))]
 
 
 def categories(status="all") -> list[dict]:
@@ -486,14 +785,19 @@ def mark_all_done(category=None) -> int:
 
 
 def delete_item(item_id: str) -> bool:
-    it = get_item(item_id)
-    if not it:
-        return False
     with _lock, db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if not c.execute("DELETE FROM items WHERE id=?", (item_id,)).rowcount:
+            return False
+        paths = c.execute("SELECT DISTINCT file_path FROM item_versions WHERE item_id=?", (item_id,)).fetchall()
+        c.execute("DELETE FROM item_search WHERE rowid IN (SELECT revision_id FROM item_versions WHERE item_id=?)", (item_id,))
+        c.execute("DELETE FROM item_versions WHERE item_id=?", (item_id,))
+        c.execute("DELETE FROM item_relations WHERE item_id=? OR parent_id=?", (item_id, item_id))
+        c.execute("DELETE FROM item_comments WHERE item_id=?", (item_id,))
         c.execute("DELETE FROM shares WHERE item_id=?", (item_id,))
         c.execute("DELETE FROM item_state WHERE id=?", (item_id,))
-        c.execute("DELETE FROM items WHERE id=?", (item_id,))
-    (FILES_DIR / it["file_path"]).unlink(missing_ok=True)
+    for row in paths:
+        (FILES_DIR / row["file_path"]).unlink(missing_ok=True)
     return True
 
 

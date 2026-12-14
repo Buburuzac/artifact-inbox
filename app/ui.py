@@ -20,6 +20,7 @@ from . import i18n, office_preview, store
 from .i18n import t
 
 CURRENT_USER: contextvars.ContextVar[str] = contextvars.ContextVar("inbox_ui_user", default="")
+CURRENT_COMMENT_AUTHOR: contextvars.ContextVar[str] = contextvars.ContextVar("inbox_comment_author", default="human")
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 ASSET_V = hashlib.sha256(b"".join(open(os.path.join(STATIC_DIR, f), "rb").read()
                                   for f in sorted(os.listdir(STATIC_DIR)))).hexdigest()[:10]
@@ -207,6 +208,8 @@ def _meta(it: dict, link_project: bool = True) -> str:
     parts = [f"<span class='badge badge-info'>{e(it['category'])}</span>",
              f"<span class='badge badge-muted'>{TYPE_LABEL.get(it['type'], e(it['type']))}</span>",
              f"<span>{e(it['source_agent'])}</span>", f"<span>{i18n.when(it['created_at'])}</span>"]
+    if it.get("version", 1) > 1:
+        parts.append(f"<span>{t('Updated by {name} · {when}', name=e(it['updated_by']), when=i18n.when(it['updated_at']))}</span>")
     if it.get("project_id") and it.get("project_name"):
         name = e(it["project_name"])
         parts.append(f"<a href='/projects/{it['project_id']}'>{icon('folder', 13)} {name}</a>" if link_project
@@ -309,7 +312,25 @@ def copy_line(el_id: str, value: str) -> str:
             f"<span class=label>{t('Copy to clipboard')}</span></button></div>")
 
 
-def _reader(it: dict, notice: str = "") -> Response:
+def _comments_panel(item_id: str, offset: int) -> str:
+    target = f"/i/{item_id}"
+    comments = store.list_comments(item_id, limit=51, offset=offset)
+    notes = "".join(
+        f"<p><strong>{e(note['author'])}</strong> · {i18n.when(note['created_at'])}</p>"
+        f"<p style='white-space:pre-wrap;overflow-wrap:anywhere'>{e(note['text'])}</p>"
+        for note in comments[:50]
+    )
+    previous = (f"<a class=btn href='{target}?comments_offset={max(0, offset - 50)}#comments'>{t('Previous')}</a>"
+                if offset else "")
+    following = (f"<a class=btn href='{target}?comments_offset={offset + 50}#comments'>{t('Next')}</a>"
+                 if len(comments) > 50 else "")
+    return (f"<div class=card id=comments><h3 class=card-title>{t('Comments')}</h3>{notes}"
+            f"<form method=post action='{target}/comments'>"
+            f"<textarea name=text rows=3 maxlength=10000 aria-label='{t('Comment')}' required></textarea>"
+            f"<button class=btn>{t('Add comment')}</button></form>{previous}{following}</div>")
+
+
+def _reader(it: dict, notice: str = "", *, comments_offset: int = 0) -> Response:
     me = f"/i/{it['id']}"
     raw = f"/raw/{it['id']}"
     path = store.file_for(it)
@@ -345,7 +366,8 @@ def _reader(it: dict, notice: str = "") -> Response:
     actions = (_toggle(it, me, compact=False)
                + f"<a class=btn href='{raw}?download=1'>{icon('download', 16)} {t('Download')}</a>"
                + _delete(it, "/", compact=False))
-    body = notice + head + view + f"<div class=reader-side>{project_card}{_share_panel(it)}</div>"
+    body = (notice + head + view + f"<div class=reader-side>{project_card}{_share_panel(it)}"
+            f"{_comments_panel(it['id'], comments_offset)}</div>")
     return page(it["title"], body, side=sidebar("all", it["category"], project_id=it.get("project_id") or ""),
                 script=extra, actions=actions)
 
@@ -354,7 +376,23 @@ def reader(request: Request) -> Response:
     it = store.get_item(request.path_params["id"])
     if not it:
         return page(t("Not found"), alert("error", f"{t('Not found')}. <a href='/'>{t('Back to inbox')}</a>"), 404)
-    return _reader(it)
+    try:
+        comments_offset = max(0, min(int(request.query_params.get("comments_offset", 0)), 2**31 - 1))
+    except ValueError:
+        comments_offset = 0
+    return _reader(it, comments_offset=comments_offset)
+
+
+async def comment(request: Request) -> Response:
+    form = await _form(request)
+    if form is None:
+        return form_error()
+    item_id = request.path_params["id"]
+    try:
+        store.add_comment(item_id, str(form.get("text") or ""), author=CURRENT_COMMENT_AUTHOR.get())
+    except store.PushError as error:
+        return page(t("Comments"), alert("error", e(error)), error.status)
+    return RedirectResponse(f"/i/{item_id}#comments", 303)
 
 
 async def create_share(request: Request) -> Response:
@@ -621,6 +659,7 @@ routes = [
     Route("/", index), Route("/healthz", healthz),
     Route("/install", _public_text("docs/INSTALL.md")), Route("/install/SKILL.md", _public_text("skill/SKILL.md")), Route("/i/{id}", reader), Route("/raw/{id}", raw), Route("/state/{id}", state, methods=["GET", "PUT"]),
     Route("/i/{id}/project", move_item, methods=["POST"]),
+    Route("/i/{id}/comments", comment, methods=["POST"]),
     Route("/i/{id}/shares", create_share, methods=["POST"]),
     Route("/i/{id}/shares/{share_id}/revoke", revoke_share, methods=["POST"]),
     Route("/i/{id}/{action}", act, methods=["POST"]), Route("/bulk/done", bulk, methods=["POST"]),

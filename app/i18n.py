@@ -11,6 +11,15 @@ except Exception:  # unknown zone or no tz database: fall back to UTC
 LANG = "ru" if os.environ.get("INBOX_LANG", "en").lower().startswith("ru") else "en"
 
 RU = {
+    "Updated by {name} · {when}": "Дополнено: {name} · {when}",
+    "Comments": "Комментарии",
+    "Comment": "Комментарий",
+    "Add comment": "Добавить комментарий",
+    "Previous": "Назад",
+    "Next": "Далее",
+    "Permissions": "Права",
+    "Read only": "Только чтение",
+    "Read and write": "Чтение и запись",
     "Preview unavailable. Download the original file to view it.": "Предпросмотр недоступен. Скачайте оригинал для просмотра.",
     "Preview shows up to 12 sheets and the first 50 rows and 20 columns per sheet.":
         "В предпросмотре до 12 листов и первые 50 строк и 20 столбцов каждого листа.",

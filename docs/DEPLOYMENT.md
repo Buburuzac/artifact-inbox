@@ -9,6 +9,7 @@
 | `/install`, `/install/SKILL.md` | Public by design. Setup docs for agents; `?claim=` only echoes the code you already hold. |
 | `/healthz` | Public (health check). |
 | `/s/<token>`, `/s/<token>/raw` | Public read and download access to one artifact while the link is valid. The token is stored as a SHA-256 hash and can be revoked. |
+| `/dl/…` | GET/HEAD with a 10-minute HMAC signature for one binary version. Disabled without `INBOX_DOWNLOAD_SIGNING_KEY`. |
 | everything else (web UI) | HTTP basic auth if `INBOX_UI_PASSWORD` is set (user `INBOX_UI_USER`, default `admin`); otherwise **open**. |
 
 The simplest safe setup: set `INBOX_UI_PASSWORD`, serve over HTTPS. Alternatively keep the port on
@@ -81,3 +82,30 @@ behind the UI login. The OAuth metadata (issuer, resource) follows the address t
 
 To move an existing instance, stop the old container, copy its data volume into the new one
 (`docker run --rm -v old:/from:ro -v new:/to alpine cp -a /from/. /to/`), then deploy.
+
+
+## Enabling signed downloads
+
+Set `INBOX_DOWNLOAD_SIGNING_KEY` to an independent secret generated with `openssl rand -hex 32`.
+Keep it the same across replicas of this instance. Rotation invalidates outstanding links. A link is
+bound to one item version and is valid for up to 600 seconds. Revoking the agent token also invalidates its links.
+
+With the owner's approval, add a separate Cloudflare Access Bypass policy scoped to `/dl/*` on each hostname
+used for downloads. Keep other Access applications and policies in place. Configure a cache bypass for the
+same paths and exclude these URLs from proxy access logs. The signed URL grants temporary access to the file.
+The response is an attachment and has `Cache-Control: private, no-store`. Verify that a signed URL downloads
+with `curl`, an expired or modified URL returns 404, and UI pages still require login.
+[Cloudflare Access application paths](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/app-paths/)
+[Cloudflare Cache Rules](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)
+
+## Upgrading the document store
+
+Stop writers and take a fresh snapshot of the volume. Include the SQLite database and `files/`. With writers
+stopped, take a complete volume copy or use SQLite's online backup API to include WAL contents in the copied
+database. Check the snapshot with `PRAGMA integrity_check` and verify the referenced files exist.
+
+Start the new image with the snapshot tested on a separate volume first. At production cutover, use a single
+writer generation during migration. The old image writes files in place and can overwrite an old revision if
+it shares the upgraded volume. After cutover check `/healthz`, search and get_content with an agent token, and
+verify the UI still requires login. If reverting the app after writers have resumed, first preserve the upgraded
+volume and reconcile any writes before restoring a pre-upgrade snapshot.

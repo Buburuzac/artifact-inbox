@@ -27,15 +27,15 @@ def client():
         yield c
 
 
-def rpc(client, method, params, id_=1):
-    r = client.post("/mcp", headers={**AUTH, "Accept": "application/json, text/event-stream"},
+def rpc(client, method, params, id_=1, auth=AUTH):
+    r = client.post("/mcp", headers={**auth, "Accept": "application/json, text/event-stream"},
                     json={"jsonrpc": "2.0", "id": id_, "method": method, "params": params})
     assert r.status_code == 200, r.text
     return r.json()
 
 
-def call(client, name, args):
-    out = rpc(client, "tools/call", {"name": name, "arguments": args})["result"]
+def call(client, name, args, auth=AUTH):
+    out = rpc(client, "tools/call", {"name": name, "arguments": args}, auth=auth)["result"]
     if not out.get("isError"):
         out["structuredContent"] = json.loads(out["content"][0]["text"])
     return out
@@ -153,6 +153,8 @@ def test_office_previews(client):
             assert expected in page and "&lt;script&gt;Preview&lt;/script&gt;" in page
             assert "<script>Preview</script>" not in page and "Out of preview" not in page
         assert client.get(f"/raw/{iid}").content == data.getvalue()
+        text = call(client, "get_content", {"id": iid})["structuredContent"]["content"]
+        assert ("| Out of preview |" if typ == "xlsx" else "| Word cell |") in text
 
 
 PNG = base64.b64decode(
@@ -271,7 +273,8 @@ def test_public_origin_works_behind_proxy(client, monkeypatch):
 def test_mcp_tools_flow(client):
     tools = {t["name"] for t in rpc(client, "tools/list", {})["result"]["tools"]}
     assert tools == {"push_artifact", "update_artifact", "move_artifact", "list_items", "get_item", "mark_done", "list_categories", "delete_item",
-                     "create_project", "list_projects", "delete_project"}
+                     "create_project", "list_projects", "delete_project", "get_content", "search", "edit_artifact",
+                     "append_section", "list_versions", "restore_version", "add_comment", "list_comments"}
     b64 = base64.b64encode(PDF).decode()
     res = call(client, "push_artifact", {"title": "A PDF", "category": "Finance", "content_base64": b64,
                                          "filename": "x.pdf", "source_agent": "test", "summary": "s"})
@@ -461,7 +464,7 @@ def test_update_in_place(client):
     assert r.status_code == 200 and r.json()["id"] == iid and r.json()["type"] == "html"
     it = store.get_item(iid)
     assert it["title"] == "U2" and it["done"] == 1 and "two" in client.get(f"/raw/{iid}").text
-    assert not (store.FILES_DIR / f"{iid}.md").exists()
+    assert store.file_for(store.item_version(iid, 1)).read_bytes() == b"# one"
     assert client.put("/api/items/nope", headers=AUTH, files={"file": ("a.md", b"x")}).status_code == 404
     assert client.put(f"/api/items/{iid}", files={"file": ("a.md", b"x")}).status_code == 401
 
@@ -745,3 +748,181 @@ def test_cloudflare_access_jwt_replaces_password(client, monkeypatch):
                        files={"file": ("a.md", b"x")}).status_code == 401
     monkeypatch.setattr(cf_access, "EMAILS", set())  # not configured: password only
     assert get(tok()).status_code == 401
+
+
+def test_mcp_get_content_search_and_filters(client):
+    project = call(client, "create_project", {"name": "Search trial files"})["structuredContent"]["id"]
+    raw = ("<!doctype html><html><head><style>.secretstyle { color:red; }</style></head>"
+           "<body><h1>Ускорение пересчёта · Trial 19–23</h1><p>ИНДЕКСЫ stock_move_line</p>"
+           "<script>hiddenkeyword()</script><table><tr><th>Plan</th><th>Cost</th></tr>"
+           "<tr><td>Faktura</td><td>123</td></tr></table><!--" + "я" * 45_000 + "--></body></html>")
+    iid = call(client, "push_artifact", {"title": "Trial 23", "type": "html", "content_text": raw,
+                                       "summary": "Проверка скорости", "project_id": project,
+                                       "source_agent": "trial-author"})["structuredContent"]["id"]
+    client.post(f"/i/{iid}/done", data=form())
+
+    for fmt in ("text", "markdown"):
+        result = call(client, "get_content", {"id": iid, "format": fmt})["structuredContent"]
+        assert result["version"] == 1 and result["next_offset"] is None
+        assert "| Plan | Cost |" in result["content"] and "| Faktura | 123 |" in result["content"]
+        assert "hiddenkeyword" not in result["content"] and "secretstyle" not in result["content"]
+
+    page = {"next_offset": 0}
+    parts = []
+    while page["next_offset"] is not None:
+        page = call(client, "get_content", {"id": iid, "format": "raw", "version": 1,
+                                             "limit": 10_000, "offset": page["next_offset"]})["structuredContent"]
+        parts.append(page["content"])
+    assert len(parts) == 5 and "".join(parts) == raw and page["total_length"] == len(raw)
+
+    for query in ("trial 23", "индексы stock_move_line", "FAKTUR", "проверк скор"):
+        found = call(client, "search", {"query": query, "project_id": project, "source_agent": "trial-author"})
+        result = found["structuredContent"]["items"]
+        assert len(result) == 1 and result[0]["id"] == iid
+        assert result[0]["project"] == "Search trial files" and "[" in result[0]["snippets"][0]
+    for query in ("secretstyle", "hiddenkeyword"):
+        assert not call(client, "search", {"query": query})["structuredContent"]["items"]
+    assert not call(client, "search", {"query": "faktur", "status": "unread"})["structuredContent"]["items"]
+    filters = {"status": "all", "project_id": project, "source_agent": "trial-author"}
+    items = call(client, "list_items", dict(filters, updated_since="2020-01-01T01:00:00+01:00"))
+    assert [it["id"] for it in items["structuredContent"]["items"]] == [iid]
+    assert call(client, "list_items", dict(filters, updated_since="2099-01-01T00:00:00Z"))["structuredContent"]["count"] == 0
+
+
+def test_mcp_versions_edit_append_and_restore(client):
+    writer = _redeem(client, _claim("version-writer")).json()
+    auth = {"Authorization": f"Bearer {writer['token']}"}
+    source = '<html><body><p>Original clue</p><p>dupe dupe</p><footer id="notes">Footer</footer></body></html>'
+    author = _redeem(client, _claim("original-author")).json()
+    author_auth = {"Authorization": f"Bearer {author['token']}"}
+    iid = call(client, "push_artifact", {"title": "Versioned notes", "type": "html",
+                                       "content_text": source}, author_auth)["structuredContent"]["id"]
+    conflict = call(client, "edit_artifact", {"id": iid, "expected_version": 0,
+                    "edits": [{"old": "Original", "new": "Updated"}]}, auth)
+    assert conflict["isError"] and "current_version=1" in conflict["content"][0]["text"]
+    assert conflict["structuredContent"]["current_version"] == 1
+    invalid = call(client, "edit_artifact", {"id": iid, "expected_version": 1,
+                   "edits": [{"old": "Original", "new": "Updated"}, {"old": "dupe", "new": ""}]}, auth)
+    assert invalid["isError"]
+    failed_rest = client.put(f"/api/items/{iid}", headers=auth, data={"expected_version": "0"},
+                             files={"file": ("x.html", b"<p>stale</p>")})
+    assert failed_rest.status_code == 409 and failed_rest.json()["current_version"] == 1
+
+    def get_version(version=None):
+        return call(client, "get_content", {"id": iid, "format": "raw", "version": version}, auth)["structuredContent"]
+
+    assert get_version()["content"] == source and get_version()["version"] == 1
+    edit = call(client, "edit_artifact", {"id": iid, "expected_version": 1,
+                "edits": [{"old": "Original clue", "new": "Different clue"}]}, auth)["structuredContent"]
+    assert edit["version"] == 2 and edit["updated_by"] == writer["name"] and edit["created_by"] == "original-author"
+    assert edit["updated_at"] and writer["name"] in client.get(f"/i/{iid}").text
+    assert call(client, "search", {"query": "different clue"}, auth)["structuredContent"]["items"][0]["id"] == iid
+    assert get_version(1)["content"] == source
+
+    append = call(client, "append_section", {"id": iid, "content": "<p>Added</p>", "before": "notes",
+                                            "expected_version": 2}, auth)["structuredContent"]
+    assert append["version"] == 3 and "<p>Added</p>\n\n<footer" in get_version()["content"]
+    versions = call(client, "list_versions", {"id": iid}, auth)["structuredContent"]["versions"]
+    assert [(row["version"], row["updated_by"]) for row in versions] == [
+        (3, writer["name"]), (2, writer["name"]), (1, "original-author"),
+    ]
+    restored = call(client, "restore_version", {"id": iid, "version": 1, "expected_version": 3}, auth)
+    assert restored["structuredContent"]["version"] == 4 and get_version()["content"] == source
+    assert not call(client, "search", {"query": "different clue"}, auth)["structuredContent"]["items"]
+    paths = {store.file_for(store.item_version(iid, version)) for version in (1, 2, 3, 4)}
+    assert len(paths) == 3
+    assert call(client, "delete_item", {"id": iid})["structuredContent"]["deleted"]
+    assert all(not path.exists() for path in paths)
+
+
+def test_temporary_download_attachment(client, monkeypatch):
+    from urllib.parse import urlsplit
+
+    from app import downloads
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("INBOX_DOWNLOAD_SIGNING_KEY", "s" * 64)
+    monkeypatch.setenv("INBOX_UI_PASSWORD", "ui-password")
+    clock = SimpleNamespace(time=lambda: 1_850_000_000, strftime=downloads.time.strftime,
+                            gmtime=downloads.time.gmtime)
+    monkeypatch.setattr(downloads, "time", clock)
+    reader = _redeem(client, _claim("download-agent")).json()
+    auth = {"Authorization": f"Bearer {reader['token']}"}
+    iid = call(client, "push_artifact", {"title": "Download PDF", "filename": "artifact.pdf",
+               "content_base64": base64.b64encode(PDF).decode()}, auth)["structuredContent"]["id"]
+    link = call(client, "get_content", {"id": iid, "format": "raw"}, auth)["structuredContent"]
+    path = urlsplit(link["download_url"]).path
+    downloaded = client.get(path)
+    assert downloaded.status_code == 200 and downloaded.content == PDF
+    assert downloaded.headers["content-disposition"].startswith("attachment")
+    assert "no-store" in downloaded.headers["cache-control"]
+    assert client.get(path[:-1] + ("0" if path[-1] != "0" else "1")).status_code == 404
+    assert client.get(f"/i/{iid}", headers=auth).status_code == 401
+    assert client.get(f"/raw/{iid}", headers=auth).status_code == 401
+    clock.time = lambda: 1_850_000_599
+    assert client.head(path).status_code == 200
+    clock.time = lambda: 1_850_000_600
+    assert client.get(path).status_code == 404
+    clock.time = lambda: 1_850_000_001
+    agent_id = next(item["id"] for item in agents.list_agents() if item["name"] == reader["name"])
+    assert agents.revoke(agent_id)
+    assert client.get(path).status_code == 404
+
+
+def test_read_only_claim_relations_and_comments(client, monkeypatch):
+    _docs(monkeypatch)
+    issued = client.post("/agents/new", data=form({"name": "scoped-reader", "permission": "read"}))
+    assert issued.status_code == 200 and "Read only" in issued.text
+    code = re.search(r"claim=([\w-]{43})", issued.text)[1]
+    result = _redeem(client, code).json()
+    assert result["scopes"] == ["inbox:read"]
+    auth = {"Authorization": f"Bearer {result['token']}"}
+    parent = call(client, "push_artifact", {"title": "First draft", "content_text": "Readable source"})
+    parent = parent["structuredContent"]["id"]
+    child = call(client, "push_artifact", {"title": "Second draft", "content_text": "# Child", "based_on": [parent]})
+    child = child["structuredContent"]["id"]
+    assert call(client, "get_item", {"id": child}, auth)["structuredContent"]["related"]["based_on"] == [parent]
+    assert call(client, "get_item", {"id": parent}, auth)["structuredContent"]["related"]["derived"] == [child]
+    assert call(client, "get_content", {"id": parent}, auth)["structuredContent"]["content"] == "Readable source"
+    assert call(client, "search", {"query": "Readable"}, auth)["structuredContent"]["count"] == 1
+
+    for name, args in (
+        ("push_artifact", {"title": "No write", "content_text": "text"}),
+        ("update_artifact", {"id": parent, "content_text": "text"}),
+        ("edit_artifact", {"id": parent, "edits": [{"old": "source", "new": "body"}], "expected_version": 1}),
+        ("append_section", {"id": parent, "content": "text", "format": "markdown"}),
+        ("restore_version", {"id": parent, "version": 1, "expected_version": 1}),
+        ("move_artifact", {"id": parent}), ("mark_done", {"id": parent}), ("delete_item", {"id": parent}),
+        ("create_project", {"name": "No write"}), ("delete_project", {"id": parent}),
+        ("add_comment", {"id": parent, "text": "No write"}),
+    ):
+        error = call(client, name, args, auth)
+        assert error["isError"] and "inbox:write" in error["content"][0]["text"], name
+    assert client.post("/api/push", headers=auth).status_code == 403
+    assert client.put(f"/api/items/{parent}", headers=auth).status_code == 403
+    assert client.patch(f"/api/items/{parent}/project", headers=auth).status_code == 403
+    assert client.post("/api/projects", headers=auth).status_code == 403
+    assert client.get("/api/projects", headers=auth).status_code == 200
+    assert client.post(f"/i/{parent}/comments", data={"text": "Rejected"}).status_code == 403
+    assert client.post(f"/i/{parent}/comments", data=form({"text": "<script>alert(1)</script>"})).status_code == 200
+    comments = call(client, "list_comments", {"id": parent}, auth)["structuredContent"]["comments"]
+    assert comments[0]["text"] == "<script>alert(1)</script>" and comments[0]["author"] == "human"
+    page = client.get(f"/i/{parent}").text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<script>alert(1)</script>" not in page
+
+
+def test_concurrent_expected_version_only_commits_once(client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    iid = call(client, "push_artifact", {"title": "Concurrent update", "content_text": "start"})["structuredContent"]["id"]
+
+    def write(label):
+        return call(client, "update_artifact", {"id": iid, "content_text": label, "expected_version": 1})
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(write, ("first writer", "second writer")))
+    assert sorted(result.get("isError", False) for result in results) == [False, True]
+    failure = next(result for result in results if result.get("isError"))
+    assert failure["structuredContent"]["current_version"] == 2
+    assert [row["version"] for row in store.versions(iid)] == [2, 1]
+    assert store.source_text(store.item_version(iid, 1)) == "start"
